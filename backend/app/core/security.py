@@ -3,9 +3,11 @@
 import hashlib
 import secrets
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from typing import Optional
 
 import jwt
+from jwt import InvalidTokenError, PyJWKClient
 from passlib.context import CryptContext
 
 from app.core.config import get_settings
@@ -60,6 +62,33 @@ def create_access_token(
 
 def decode_access_token(token: str) -> dict:
     return jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
+
+
+@lru_cache(maxsize=2)
+def _get_jwks_client(jwks_url: str) -> PyJWKClient:
+    return PyJWKClient(jwks_url)
+
+
+def verify_auth0_id_token(id_token: str) -> dict:
+    """Validate Auth0-issued ID token and return decoded claims."""
+    if not settings.AUTH0_DOMAIN or not settings.AUTH0_CLIENT_ID:
+        raise ValueError("Auth0 is not configured")
+
+    issuer = f"https://{settings.AUTH0_DOMAIN}/"
+    audience = settings.AUTH0_AUDIENCE or settings.AUTH0_CLIENT_ID
+    jwks_url = f"{issuer}.well-known/jwks.json"
+
+    try:
+        signing_key = _get_jwks_client(jwks_url).get_signing_key_from_jwt(id_token).key
+        return jwt.decode(
+            id_token,
+            signing_key,
+            algorithms=["RS256"],
+            audience=audience,
+            issuer=issuer,
+        )
+    except InvalidTokenError as exc:
+        raise ValueError("Invalid Auth0 token") from exc
 
 
 def compute_file_hash(content: bytes) -> str:

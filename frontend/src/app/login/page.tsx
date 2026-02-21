@@ -5,11 +5,15 @@ import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { login } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { isAuth0Enabled, startAuth0GoogleLogin } from "@/lib/auth0";
 import toast from "react-hot-toast";
 
 export default function LoginPage() {
   const router = useRouter();
   const { setAuth } = useAuth();
+  const authMode = (process.env.NEXT_PUBLIC_AUTH_MODE || "local").trim().toLowerCase();
+  const localAuthEnabled = authMode === "local" || authMode === "hybrid";
+  const auth0Enabled = isAuth0Enabled();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
@@ -33,6 +37,16 @@ export default function LoginPage() {
     }
   };
 
+  const handleGoogleLogin = async () => {
+    setLoading(true);
+    try {
+      await startAuth0GoogleLogin("login");
+    } catch (err: any) {
+      toast.error(err.message || "Google login failed");
+      setLoading(false);
+    }
+  };
+
   return (
     <div className="min-h-screen flex items-center justify-center bg-gray-50">
       <div className="max-w-md w-full space-y-8">
@@ -40,7 +54,37 @@ export default function LoginPage() {
           <h1 className="text-3xl font-bold text-gray-900">ContractSaveAI</h1>
           <p className="mt-2 text-gray-600">Sign in to your account</p>
         </div>
-        <form className="mt-8 space-y-6 bg-white p-8 rounded-xl shadow-sm" onSubmit={handleSubmit}>
+        <div className="mt-8 space-y-6 bg-white p-8 rounded-xl shadow-sm">
+          {auth0Enabled && (
+            <button
+              type="button"
+              onClick={handleGoogleLogin}
+              disabled={loading}
+              className="w-full flex justify-center py-2.5 px-4 border border-gray-300 rounded-lg shadow-sm text-sm font-medium text-gray-800 bg-white hover:bg-gray-50 disabled:opacity-50"
+            >
+              Continue with Google
+            </button>
+          )}
+
+          {auth0Enabled && localAuthEnabled && (
+            <div className="relative">
+              <div className="absolute inset-0 flex items-center">
+                <div className="w-full border-t border-gray-200" />
+              </div>
+              <div className="relative flex justify-center text-xs uppercase">
+                <span className="bg-white px-2 text-gray-500">or use email</span>
+              </div>
+            </div>
+          )}
+
+          {!localAuthEnabled && (
+            <p className="text-sm text-center text-gray-600">
+              Email/password login is disabled. Use Google sign-in above.
+            </p>
+          )}
+
+          {localAuthEnabled && (
+            <form className="space-y-6" onSubmit={handleSubmit}>
           <div className="space-y-4">
             <div>
               <label htmlFor="email" className="block text-sm font-medium text-gray-700">
@@ -76,13 +120,16 @@ export default function LoginPage() {
           >
             {loading ? "Signing in..." : "Sign in"}
           </button>
+            </form>
+          )}
+
           <p className="text-center text-sm text-gray-600">
             Don&apos;t have an account?{" "}
             <Link href="/signup" className="text-primary-600 hover:text-primary-500 font-medium">
               Sign up
             </Link>
           </p>
-        </form>
+        </div>
       </div>
     </div>
   );

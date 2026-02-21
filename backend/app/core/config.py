@@ -29,6 +29,10 @@ class Settings(BaseSettings):
     S3_REGION: str = "us-east-1"
 
     # Auth
+    AUTH_MODE: str = "local"  # local | auth0 | hybrid
+    AUTH0_DOMAIN: str = ""
+    AUTH0_CLIENT_ID: str = ""
+    AUTH0_AUDIENCE: str = ""
     JWT_SECRET_KEY: str = "change-me-in-production"
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRATION_MINUTES: int = 60
@@ -65,6 +69,10 @@ class Settings(BaseSettings):
         "S3_SECRET_KEY",
         "S3_BUCKET_NAME",
         "S3_REGION",
+        "AUTH_MODE",
+        "AUTH0_DOMAIN",
+        "AUTH0_CLIENT_ID",
+        "AUTH0_AUDIENCE",
         "JWT_SECRET_KEY",
         "JWT_ALGORITHM",
         "INGESTION_MODE",
@@ -83,6 +91,14 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return value.strip()
         return value
+
+    @field_validator("AUTH_MODE", mode="after")
+    @classmethod
+    def validate_auth_mode(cls, value: str):
+        normalized = value.strip().lower()
+        if normalized not in {"local", "auth0", "hybrid"}:
+            raise ValueError("AUTH_MODE must be one of: local, auth0, hybrid")
+        return normalized
 
     @field_validator("DATABASE_INIT_ON_STARTUP", mode="before")
     @classmethod

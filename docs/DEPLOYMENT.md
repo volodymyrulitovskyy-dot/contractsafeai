@@ -79,6 +79,11 @@ Use `frontend/.env.vercel.example` as template.
 
 Set:
 - `NEXT_PUBLIC_API_URL=https://<BACKEND_URL>`
+- `NEXT_PUBLIC_AUTH_MODE=auth0`
+- `NEXT_PUBLIC_AUTH0_DOMAIN=<YOUR_AUTH0_DOMAIN>`
+- `NEXT_PUBLIC_AUTH0_CLIENT_ID=<YOUR_AUTH0_CLIENT_ID>`
+- `NEXT_PUBLIC_AUTH0_AUDIENCE=<YOUR_AUTH0_API_AUDIENCE>` (optional)
+- `NEXT_PUBLIC_AUTH0_CONNECTION=google-oauth2`
 
 Deploy:
 
@@ -86,10 +91,30 @@ Deploy:
 npx vercel@latest login
 npx vercel@latest link --cwd frontend
 npx vercel@latest env add NEXT_PUBLIC_API_URL production --cwd frontend
+npx vercel@latest env add NEXT_PUBLIC_AUTH_MODE production --cwd frontend
+npx vercel@latest env add NEXT_PUBLIC_AUTH0_DOMAIN production --cwd frontend
+npx vercel@latest env add NEXT_PUBLIC_AUTH0_CLIENT_ID production --cwd frontend
+npx vercel@latest env add NEXT_PUBLIC_AUTH0_AUDIENCE production --cwd frontend
+npx vercel@latest env add NEXT_PUBLIC_AUTH0_CONNECTION production --cwd frontend
 npx vercel@latest deploy --cwd frontend --prod
 ```
 
-## 5. Verify Online Portal
+## 5. Configure Auth0 + Google
+
+1. In Auth0, create a Regular Web Application (or SPA) and enable Google social connection.
+2. Allowed callback URLs:
+   - `https://<FRONTEND_URL>/auth/callback`
+3. Allowed logout URLs:
+   - `https://<FRONTEND_URL>`
+4. Allowed web origins:
+   - `https://<FRONTEND_URL>`
+5. Set backend env vars:
+   - `AUTH_MODE=auth0` (or `hybrid`)
+   - `AUTH0_DOMAIN=<YOUR_AUTH0_DOMAIN>`
+   - `AUTH0_CLIENT_ID=<YOUR_AUTH0_CLIENT_ID>`
+   - `AUTH0_AUDIENCE=<YOUR_AUTH0_API_AUDIENCE>` (optional)
+
+## 6. Verify Online Portal
 
 Run checks against deployed URLs:
 
@@ -102,4 +127,3 @@ Open frontend URL and test:
 1. Sign up
 2. Upload a PDF
 3. Search/chat
-

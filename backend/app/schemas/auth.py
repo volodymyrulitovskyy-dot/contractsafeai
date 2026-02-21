@@ -15,6 +15,11 @@ class LoginRequest(BaseModel):
     password: str = Field(..., min_length=1)
 
 
+class Auth0LoginRequest(BaseModel):
+    id_token: str = Field(..., min_length=20)
+    organization_name: str | None = Field(default=None, min_length=1, max_length=255)
+
+
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"

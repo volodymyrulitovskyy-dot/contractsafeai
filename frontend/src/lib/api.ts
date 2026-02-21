@@ -80,6 +80,22 @@ export async function login(email: string, password: string) {
   });
 }
 
+export async function auth0Login(idToken: string, organizationName?: string) {
+  return request<{
+    access_token: string;
+    user_id: string;
+    tenant_id: string;
+    role: string;
+    expires_in: number;
+  }>("/api/v1/auth/auth0/login", {
+    method: "POST",
+    body: JSON.stringify({
+      id_token: idToken,
+      organization_name: organizationName,
+    }),
+  });
+}
+
 // Contracts
 export async function getContracts(params?: {
   page?: number;
