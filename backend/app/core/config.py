@@ -20,6 +20,10 @@ class Settings(BaseSettings):
     # Redis
     REDIS_URL: str = "redis://localhost:6379/0"
     INGESTION_MODE: str = "queue"  # queue | inline
+    SOURCE_SYNC_MODE: str = "queue"  # queue | inline
+    SOURCE_SYNC_MAX_FILES: int = 5000
+    SOURCE_SYNC_JOB_TTL_SECONDS: int = 86400
+    SOURCE_SYNC_JOB_TIMEOUT_SECONDS: int = 14400
 
     # S3 / MinIO
     S3_ENDPOINT_URL: str = "http://localhost:9000"
@@ -38,6 +42,11 @@ class Settings(BaseSettings):
     JWT_EXPIRATION_MINUTES: int = 60
     PASSWORD_MIN_LENGTH: int = 12
     CORS_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000"
+    DESKTOP_SYNC_ALLOW_ANY_PATH: bool = True
+    DESKTOP_SYNC_ALLOWED_ROOTS: str = ""
+
+    # Google Drive sync
+    GOOGLE_SERVICE_ACCOUNT_JSON: str = ""
 
     # AI Providers
     LLM_PROVIDER: str = "anthropic"  # anthropic | openai | mock
@@ -76,6 +85,9 @@ class Settings(BaseSettings):
         "JWT_SECRET_KEY",
         "JWT_ALGORITHM",
         "INGESTION_MODE",
+        "SOURCE_SYNC_MODE",
+        "DESKTOP_SYNC_ALLOWED_ROOTS",
+        "GOOGLE_SERVICE_ACCOUNT_JSON",
         "CORS_ORIGINS",
         "LLM_PROVIDER",
         "ANTHROPIC_API_KEY",
@@ -100,7 +112,11 @@ class Settings(BaseSettings):
             raise ValueError("AUTH_MODE must be one of: local, auth0, hybrid")
         return normalized
 
-    @field_validator("DATABASE_INIT_ON_STARTUP", mode="before")
+    @field_validator(
+        "DATABASE_INIT_ON_STARTUP",
+        "DESKTOP_SYNC_ALLOW_ANY_PATH",
+        mode="before",
+    )
     @classmethod
     def parse_boolish(cls, value):
         if isinstance(value, str):
@@ -110,6 +126,14 @@ class Settings(BaseSettings):
             if normalized in {"0", "false", "no", "n", "off"}:
                 return False
         return value
+
+    @field_validator("SOURCE_SYNC_MODE", mode="after")
+    @classmethod
+    def validate_source_sync_mode(cls, value: str):
+        normalized = value.strip().lower()
+        if normalized not in {"queue", "inline"}:
+            raise ValueError("SOURCE_SYNC_MODE must be one of: queue, inline")
+        return normalized
 
     model_config = {"env_file": ".env", "case_sensitive": True}
 

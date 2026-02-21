@@ -43,3 +43,7 @@ httpx==0.28.1
 
 # Security
 python-jose[cryptography]==3.3.0
+
+# Google Drive source sync
+google-api-python-client==2.161.0
+google-auth==2.38.0

@@ -11,7 +11,7 @@ logger = structlog.get_logger()
 
 
 def main():
-    logger.info("Starting RQ worker", queues=["ingestion", "extraction", "indexing"])
+    logger.info("Starting RQ worker", queues=["ingestion", "extraction", "indexing", "source_sync"])
 
     redis_conn = Redis.from_url(settings.REDIS_URL)
 
@@ -19,6 +19,7 @@ def main():
         Queue("ingestion", connection=redis_conn),
         Queue("extraction", connection=redis_conn),
         Queue("indexing", connection=redis_conn),
+        Queue("source_sync", connection=redis_conn),
     ]
 
     worker = Worker(queues, connection=redis_conn)

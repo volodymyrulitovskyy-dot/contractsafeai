@@ -156,6 +156,58 @@ export async function getDocumentStatus(documentIds?: string[]) {
   return request<any[]>(`/api/v1/documents/status${query}`);
 }
 
+export type SourceSyncRequest = {
+  source_type: "google_drive" | "desktop_path";
+  source: string;
+  recursive?: boolean;
+  max_files?: number;
+  contract_id?: string;
+};
+
+export type SourceSyncSummary = {
+  discovered_files: number;
+  processed_files: number;
+  uploaded_files: number;
+  queued_for_ingestion: number;
+  skipped_duplicates: number;
+  failed_files: number;
+  failed_items: string[];
+};
+
+export type SourceSyncStartResponse = {
+  mode: "queue" | "inline";
+  status: string;
+  message: string;
+  job_id?: string | null;
+  result?: SourceSyncSummary;
+};
+
+export type SourceSyncStatusResponse = {
+  job_id: string;
+  status: string;
+  source_type?: "google_drive" | "desktop_path";
+  source?: string;
+  progress_current: number;
+  progress_total: number;
+  message?: string;
+  error?: string;
+  started_at?: string;
+  updated_at?: string;
+  finished_at?: string;
+  result?: SourceSyncSummary;
+};
+
+export async function startSourceSync(payload: SourceSyncRequest) {
+  return request<SourceSyncStartResponse>("/api/v1/documents/sync", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getSourceSyncStatus(jobId: string) {
+  return request<SourceSyncStatusResponse>(`/api/v1/documents/sync/${jobId}`);
+}
+
 // Search
 export async function searchContracts(query: string, searchType = "hybrid") {
   return request<{

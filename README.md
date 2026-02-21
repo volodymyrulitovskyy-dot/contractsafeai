@@ -76,6 +76,8 @@ Browser ──► Next.js ──► FastAPI ──► Postgres (pgvector)
 | PATCH  | /api/v1/contracts/{id}/fields/{fid}| Override extracted field |
 | POST   | /api/v1/documents/upload          | Bulk upload PDFs         |
 | GET    | /api/v1/documents/status          | Processing status        |
+| POST   | /api/v1/documents/sync            | Start Google Drive/Desktop sync |
+| GET    | /api/v1/documents/sync/{job_id}   | Source sync job status   |
 | POST   | /api/v1/search                    | Hybrid search            |
 | POST   | /api/v1/chat                      | RAG chatbot              |
 | GET    | /api/v1/reviews                   | List review tasks        |

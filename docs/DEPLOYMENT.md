@@ -48,8 +48,12 @@ Important values:
 - `DATABASE_URL` and `DATABASE_URL_SYNC`: Supabase Postgres URLs
 - `S3_ENDPOINT_URL`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_BUCKET_NAME`: Supabase Storage S3 config
 - `INGESTION_MODE=inline` for serverless processing
+- `SOURCE_SYNC_MODE=inline` for small/medium source sync jobs on Vercel
 - `CORS_ORIGINS=https://<frontend-domain>`
 - `JWT_SECRET_KEY` (strong random secret)
+- `GOOGLE_SERVICE_ACCOUNT_JSON` for Google Drive folder sync
+
+For high-volume sync (1000+ docs), use `SOURCE_SYNC_MODE=queue` and run an external worker process that listens to Redis.
 
 ### Deploy
 
@@ -60,12 +64,17 @@ npx vercel@latest env add DATABASE_URL production --cwd backend
 npx vercel@latest env add DATABASE_URL_SYNC production --cwd backend
 npx vercel@latest env add REDIS_URL production --cwd backend
 npx vercel@latest env add INGESTION_MODE production --cwd backend
+npx vercel@latest env add SOURCE_SYNC_MODE production --cwd backend
+npx vercel@latest env add SOURCE_SYNC_MAX_FILES production --cwd backend
+npx vercel@latest env add SOURCE_SYNC_JOB_TTL_SECONDS production --cwd backend
+npx vercel@latest env add SOURCE_SYNC_JOB_TIMEOUT_SECONDS production --cwd backend
 npx vercel@latest env add S3_ENDPOINT_URL production --cwd backend
 npx vercel@latest env add S3_ACCESS_KEY production --cwd backend
 npx vercel@latest env add S3_SECRET_KEY production --cwd backend
 npx vercel@latest env add S3_BUCKET_NAME production --cwd backend
 npx vercel@latest env add JWT_SECRET_KEY production --cwd backend
 npx vercel@latest env add CORS_ORIGINS production --cwd backend
+npx vercel@latest env add GOOGLE_SERVICE_ACCOUNT_JSON production --cwd backend
 npx vercel@latest env add LLM_PROVIDER production --cwd backend
 npx vercel@latest env add EMBEDDING_PROVIDER production --cwd backend
 npx vercel@latest deploy --cwd backend --prod
@@ -127,3 +136,4 @@ Open frontend URL and test:
 1. Sign up
 2. Upload a PDF
 3. Search/chat
+4. Start source sync from Contracts page using Google Drive folder URL or desktop/server path
