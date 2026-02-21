@@ -1,0 +1,105 @@
+# Deploy ContractSaveAI (GitHub + Supabase + Vercel)
+
+This guide deploys:
+- `frontend` to Vercel (Next.js UI)
+- `backend` to Vercel (FastAPI)
+- database + storage to Supabase
+- source to GitHub
+
+## 1. Push to GitHub
+
+Create a new empty GitHub repo, then run from the project root:
+
+```powershell
+git add .
+git commit -m "Initial ContractSaveAI portal with cloud deployment config"
+git branch -M main
+git remote add origin https://github.com/<YOUR_USER>/<YOUR_REPO>.git
+git push -u origin main
+```
+
+## 2. Configure Supabase
+
+1. Create a Supabase project.
+2. In SQL Editor, run:
+
+```sql
+create extension if not exists vector;
+```
+
+3. In Storage, create a private bucket named `contracts`.
+4. In Storage S3 settings, create S3 access keys.
+5. Copy connection info:
+- Pooler host (`<POOLER_HOST>`)
+- Project ref (`<PROJECT_REF>`)
+- Database password
+
+## 3. Deploy Backend to Vercel
+
+Backend is preconfigured for Vercel with:
+- `backend/api/index.py`
+- `backend/vercel.json`
+
+### Set backend env vars
+
+Use `backend/.env.vercel.example` as the template.
+
+Important values:
+- `DATABASE_URL` and `DATABASE_URL_SYNC`: Supabase Postgres URLs
+- `S3_ENDPOINT_URL`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_BUCKET_NAME`: Supabase Storage S3 config
+- `INGESTION_MODE=inline` for serverless processing
+- `CORS_ORIGINS=https://<frontend-domain>`
+- `JWT_SECRET_KEY` (strong random secret)
+
+### Deploy
+
+```powershell
+npx vercel@latest login
+npx vercel@latest link --cwd backend
+npx vercel@latest env add DATABASE_URL production --cwd backend
+npx vercel@latest env add DATABASE_URL_SYNC production --cwd backend
+npx vercel@latest env add REDIS_URL production --cwd backend
+npx vercel@latest env add INGESTION_MODE production --cwd backend
+npx vercel@latest env add S3_ENDPOINT_URL production --cwd backend
+npx vercel@latest env add S3_ACCESS_KEY production --cwd backend
+npx vercel@latest env add S3_SECRET_KEY production --cwd backend
+npx vercel@latest env add S3_BUCKET_NAME production --cwd backend
+npx vercel@latest env add JWT_SECRET_KEY production --cwd backend
+npx vercel@latest env add CORS_ORIGINS production --cwd backend
+npx vercel@latest env add LLM_PROVIDER production --cwd backend
+npx vercel@latest env add EMBEDDING_PROVIDER production --cwd backend
+npx vercel@latest deploy --cwd backend --prod
+```
+
+Save the backend URL, e.g. `https://contractsaveai-api.vercel.app`.
+
+## 4. Deploy Frontend to Vercel
+
+Use `frontend/.env.vercel.example` as template.
+
+Set:
+- `NEXT_PUBLIC_API_URL=https://<BACKEND_URL>`
+
+Deploy:
+
+```powershell
+npx vercel@latest login
+npx vercel@latest link --cwd frontend
+npx vercel@latest env add NEXT_PUBLIC_API_URL production --cwd frontend
+npx vercel@latest deploy --cwd frontend --prod
+```
+
+## 5. Verify Online Portal
+
+Run checks against deployed URLs:
+
+```powershell
+curl https://<BACKEND_URL>/health
+curl https://<BACKEND_URL>/docs
+```
+
+Open frontend URL and test:
+1. Sign up
+2. Upload a PDF
+3. Search/chat
+

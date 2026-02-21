@@ -1,0 +1,83 @@
+name: CI Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: contractsaveai_test
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+      redis:
+        image: redis:7-alpine
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          cd backend
+          pip install -r requirements.txt
+      - name: Run unit tests
+        run: |
+          cd backend
+          pytest tests/unit -v --tb=short
+        env:
+          DATABASE_URL: "sqlite+aiosqlite:///./test.db"
+          DATABASE_URL_SYNC: "sqlite:///./test.db"
+          JWT_SECRET_KEY: test-secret
+          LLM_PROVIDER: mock
+          EMBEDDING_PROVIDER: mock
+
+      # SAST scan
+      - name: Run bandit security scan
+        run: |
+          pip install bandit
+          bandit -r backend/app -ll -ii --skip B101
+
+      # Dependency vulnerability scan
+      - name: Run safety check
+        run: |
+          pip install safety
+          safety check -r backend/requirements.txt || true
+
+  frontend-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install and build
+        run: |
+          cd frontend
+          npm install
+          npm run build
+      - name: Lint
+        run: |
+          cd frontend
+          npm run lint || true
