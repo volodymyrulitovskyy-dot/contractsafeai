@@ -24,13 +24,15 @@ async def lifespan(app: FastAPI):
     setup_logging()
     logger.info("Starting ContractSaveAI", version=settings.APP_VERSION)
 
-    # Create tables (dev only - use Alembic in production)
-    async with async_engine.begin() as conn:
-        # Required for pgvector-backed embeddings on Postgres/Supabase.
-        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-        await conn.run_sync(Base.metadata.create_all)
-
-    logger.info("Database tables created/verified")
+    # Database bootstrap can be disabled for serverless cold-start performance.
+    if settings.DATABASE_INIT_ON_STARTUP:
+        async with async_engine.begin() as conn:
+            # Required for pgvector-backed embeddings on Postgres/Supabase.
+            await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+            await conn.run_sync(Base.metadata.create_all)
+        logger.info("Database tables created/verified")
+    else:
+        logger.info("Skipping database bootstrap on startup")
     yield
     logger.info("Shutting down ContractSaveAI")
 

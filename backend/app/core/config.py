@@ -1,5 +1,6 @@
 """Application configuration via environment variables."""
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings
 from functools import lru_cache
 
@@ -10,6 +11,7 @@ class Settings(BaseSettings):
     APP_VERSION: str = "0.1.0"
     DEBUG: bool = False
     LOG_LEVEL: str = "INFO"
+    DATABASE_INIT_ON_STARTUP: bool = True
 
     # Database
     DATABASE_URL: str = "postgresql+asyncpg://contractsaveai:localdev123@localhost:5432/contractsaveai"
@@ -53,6 +55,45 @@ class Settings(BaseSettings):
     MAX_UPLOAD_SIZE_MB: int = 50
     MAX_BULK_UPLOAD_COUNT: int = 100
     ALLOWED_FILE_TYPES: list[str] = ["application/pdf"]
+
+    @field_validator(
+        "DATABASE_URL",
+        "DATABASE_URL_SYNC",
+        "REDIS_URL",
+        "S3_ENDPOINT_URL",
+        "S3_ACCESS_KEY",
+        "S3_SECRET_KEY",
+        "S3_BUCKET_NAME",
+        "S3_REGION",
+        "JWT_SECRET_KEY",
+        "JWT_ALGORITHM",
+        "INGESTION_MODE",
+        "CORS_ORIGINS",
+        "LLM_PROVIDER",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "EMBEDDING_PROVIDER",
+        "EMBEDDING_MODEL",
+        "LLM_MODEL",
+        "LOG_LEVEL",
+        mode="before",
+    )
+    @classmethod
+    def strip_strings(cls, value):
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+    @field_validator("DATABASE_INIT_ON_STARTUP", mode="before")
+    @classmethod
+    def parse_boolish(cls, value):
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in {"1", "true", "yes", "y", "on"}:
+                return True
+            if normalized in {"0", "false", "no", "n", "off"}:
+                return False
+        return value
 
     model_config = {"env_file": ".env", "case_sensitive": True}
 

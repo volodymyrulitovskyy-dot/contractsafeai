@@ -8,13 +8,16 @@ from app.core.config import get_settings
 settings = get_settings()
 
 # Async engine for FastAPI
-async_engine = create_async_engine(
-    settings.DATABASE_URL,
-    echo=settings.DEBUG,
-    pool_size=20,
-    max_overflow=10,
-    pool_pre_ping=True,
-)
+async_engine_kwargs = {
+    "echo": settings.DEBUG,
+    "pool_size": 20,
+    "max_overflow": 10,
+    "pool_pre_ping": True,
+}
+if settings.DATABASE_URL.startswith("postgresql+asyncpg://"):
+    async_engine_kwargs["connect_args"] = {"statement_cache_size": 0}
+
+async_engine = create_async_engine(settings.DATABASE_URL, **async_engine_kwargs)
 
 AsyncSessionLocal = async_sessionmaker(
     async_engine,
