@@ -1,13 +1,15 @@
 """Authentication endpoints - signup, login, profile."""
 
+import hashlib
 import re
 import secrets
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.core.auth_roles import is_admin_email, role_for_email
 from app.core.security import (
     hash_password, verify_password, create_access_token,
     validate_password_strength, verify_auth0_id_token,
@@ -41,16 +43,64 @@ def _auth0_enabled() -> bool:
     return _auth_mode() in {"auth0", "hybrid"}
 
 
+def _should_force_admin(email: str) -> bool:
+    return is_admin_email(email, settings.AUTH_ADMIN_EMAILS)
+
+
+def _role_for_email(email: str, default_role: str) -> str:
+    return role_for_email(email, default_role, settings.AUTH_ADMIN_EMAILS)
+
+
+def _apply_admin_override(user: User) -> bool:
+    if _should_force_admin(user.email) and user.role != "admin":
+        user.role = "admin"
+        return True
+    return False
+
+
+def _set_session_cookie(response: Response, token: str) -> None:
+    response.set_cookie(
+        key=settings.AUTH_COOKIE_NAME,
+        value=token,
+        max_age=settings.AUTH_COOKIE_MAX_AGE_SECONDS,
+        httponly=True,
+        secure=settings.AUTH_COOKIE_SECURE,
+        samesite=settings.AUTH_COOKIE_SAMESITE,
+        domain=settings.AUTH_COOKIE_DOMAIN or None,
+        path="/",
+    )
+
+
+def _clear_session_cookie(response: Response) -> None:
+    response.delete_cookie(
+        key=settings.AUTH_COOKIE_NAME,
+        domain=settings.AUTH_COOKIE_DOMAIN or None,
+        path="/",
+    )
+
+
 async def _generate_unique_tenant_slug(db: AsyncSession, tenant_name: str) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", tenant_name.lower()).strip("-") or "tenant"
-    result = await db.execute(select(Tenant).where(Tenant.slug == slug))
-    if result.scalar_one_or_none():
-        slug = f"{slug}-{int(datetime.now(timezone.utc).timestamp())}"
-    return slug
+    base_slug = re.sub(r"[^a-z0-9]+", "-", tenant_name.lower()).strip("-") or "tenant"
+    base_slug = base_slug[:90]  # Leave room for a random uniqueness suffix.
+
+    # Always suffix with random entropy to avoid collisions under concurrent signups.
+    for _ in range(20):
+        candidate = f"{base_slug}-{secrets.token_hex(3)}"
+        result = await db.execute(select(Tenant.id).where(Tenant.slug == candidate))
+        if result.scalar_one_or_none() is None:
+            return candidate
+
+    # Extremely defensive fallback.
+    return f"tenant-{secrets.token_hex(8)}"
 
 
 @router.post("/signup", response_model=TokenResponse, status_code=201)
-async def signup(request: SignupRequest, req: Request, db: AsyncSession = Depends(get_db)):
+async def signup(
+    request: SignupRequest,
+    req: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
     """Create a new tenant + admin user."""
     if not _local_auth_enabled():
         raise HTTPException(
@@ -85,7 +135,7 @@ async def signup(request: SignupRequest, req: Request, db: AsyncSession = Depend
         email=request.email,
         password_hash=hash_password(request.password),
         full_name=request.full_name,
-        role="owner",
+        role=_role_for_email(request.email, "owner"),
         last_login=datetime.now(timezone.utc),
     )
     db.add(user)
@@ -99,6 +149,7 @@ async def signup(request: SignupRequest, req: Request, db: AsyncSession = Depend
     )
 
     token = create_access_token(user.id, tenant.id, user.role)
+    _set_session_cookie(response, token)
 
     return TokenResponse(
         access_token=token,
@@ -114,11 +165,13 @@ LOCKOUT_DURATION_SECONDS = 900  # 15 minutes
 
 
 def _get_lockout_key(email: str) -> str:
-    return f"login_lockout:{email}"
+    digest = hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()
+    return f"login_lockout:{digest}"
 
 
 def _get_failed_key(email: str) -> str:
-    return f"login_failed:{email}"
+    digest = hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()
+    return f"login_failed:{digest}"
 
 
 def _check_account_lockout(email: str) -> tuple[bool, int]:
@@ -163,7 +216,12 @@ def _clear_failed_logins(email: str):
 
 
 @router.post("/login", response_model=TokenResponse)
-async def login(request: LoginRequest, req: Request, db: AsyncSession = Depends(get_db)):
+async def login(
+    request: LoginRequest,
+    req: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
     """Authenticate and return JWT token."""
     if not _local_auth_enabled():
         raise HTTPException(
@@ -174,11 +232,7 @@ async def login(request: LoginRequest, req: Request, db: AsyncSession = Depends(
     # Check account lockout
     is_locked, seconds_remaining = _check_account_lockout(request.email)
     if is_locked:
-        await log_audit_event(
-            db, None, None, "login_locked_out", "user", None,
-            {"email": request.email, "seconds_remaining": seconds_remaining},
-            ip_address=req.client.host if req.client else None,
-        )
+        # Do not write tenant-scoped audit rows when identity is unknown.
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=f"Account temporarily locked. Try again in {seconds_remaining} seconds.",
@@ -193,12 +247,13 @@ async def login(request: LoginRequest, req: Request, db: AsyncSession = Depends(
         # Record failed attempt
         fail_count = _record_failed_login(request.email)
 
-        await log_audit_event(
-            db, user.tenant_id if user else None, user.id if user else None,
-            "login_failed", "user", user.id if user else None,
-            {"email": request.email, "attempt": fail_count},
-            ip_address=req.client.host if req.client else None,
-        )
+        if user:
+            await log_audit_event(
+                db, user.tenant_id, user.id,
+                "login_failed", "user", user.id,
+                {"email": request.email, "attempt": fail_count},
+                ip_address=req.client.host if req.client else None,
+            )
 
         remaining = MAX_FAILED_ATTEMPTS - fail_count
         if remaining > 0:
@@ -214,6 +269,7 @@ async def login(request: LoginRequest, req: Request, db: AsyncSession = Depends(
 
     # Update last login
     user.last_login = datetime.now(timezone.utc)
+    _apply_admin_override(user)
     await db.flush()
 
     await log_audit_event(
@@ -222,6 +278,7 @@ async def login(request: LoginRequest, req: Request, db: AsyncSession = Depends(
     )
 
     token = create_access_token(user.id, user.tenant_id, user.role)
+    _set_session_cookie(response, token)
 
     return TokenResponse(
         access_token=token,
@@ -233,7 +290,12 @@ async def login(request: LoginRequest, req: Request, db: AsyncSession = Depends(
 
 
 @router.post("/auth0/login", response_model=TokenResponse)
-async def auth0_login(request: Auth0LoginRequest, req: Request, db: AsyncSession = Depends(get_db)):
+async def auth0_login(
+    request: Auth0LoginRequest,
+    req: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
     """Authenticate using an Auth0 ID token (Google via Auth0 Universal Login)."""
     if not _auth0_enabled():
         raise HTTPException(
@@ -273,7 +335,7 @@ async def auth0_login(request: Auth0LoginRequest, req: Request, db: AsyncSession
             email=email,
             password_hash=hash_password(secrets.token_urlsafe(48)),
             full_name=full_name,
-            role="owner",
+            role=_role_for_email(email, "owner"),
             last_login=datetime.now(timezone.utc),
         )
         db.add(user)
@@ -286,6 +348,7 @@ async def auth0_login(request: Auth0LoginRequest, req: Request, db: AsyncSession
         )
     else:
         user.last_login = datetime.now(timezone.utc)
+        _apply_admin_override(user)
         await db.flush()
         await log_audit_event(
             db, user.tenant_id, user.id, "user_login_auth0", "user", user.id,
@@ -294,6 +357,7 @@ async def auth0_login(request: Auth0LoginRequest, req: Request, db: AsyncSession
         )
 
     token = create_access_token(user.id, user.tenant_id, user.role)
+    _set_session_cookie(response, token)
     return TokenResponse(
         access_token=token,
         expires_in=settings.JWT_EXPIRATION_MINUTES * 60,
@@ -303,13 +367,34 @@ async def auth0_login(request: Auth0LoginRequest, req: Request, db: AsyncSession
     )
 
 
+@router.post("/logout")
+async def logout(response: Response):
+    """Clear session cookie."""
+    _clear_session_cookie(response)
+    return {"status": "ok"}
+
+
 @router.get("/me", response_model=UserResponse)
-async def get_profile(current_user: CurrentUser = Depends(get_current_user)):
+async def get_profile(
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    result = await db.execute(
+        select(User).where(
+            User.id == current_user.user_id,
+            User.tenant_id == current_user.tenant_id,
+            User.is_active == True,
+        )
+    )
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=401, detail="User not found or inactive")
+
     return UserResponse(
-        id=current_user.user_id,
-        email=current_user.email,
-        full_name="",  # Would query DB in production
-        role=current_user.role,
-        tenant_id=current_user.tenant_id,
-        is_active=True,
+        id=user.id,
+        email=user.email,
+        full_name=user.full_name,
+        role=user.role,
+        tenant_id=user.tenant_id,
+        is_active=user.is_active,
     )

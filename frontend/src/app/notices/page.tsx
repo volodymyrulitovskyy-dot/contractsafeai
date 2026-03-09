@@ -3,21 +3,42 @@
 import { useState, useEffect } from "react";
 import Link from "next/link";
 import AppShell from "@/components/layout/AppShell";
+import { sanitizeDisplayContractName, sanitizeDisplayCustomer, isLegacyPlaceholderDate } from "@/lib/utils";
+import { recoverFromAuthFailure } from "@/lib/auth-session";
 import toast from "react-hot-toast";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
+function buildAuthHeaders(extra?: HeadersInit): Record<string, string> {
+  const headers: Record<string, string> = {
+    ...(extra as Record<string, string>),
+  };
+  if (typeof window !== "undefined") {
+    const token = localStorage.getItem("token");
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+  }
+  return headers;
+}
+
 async function fetchApi(path: string, options?: RequestInit) {
-  const token = localStorage.getItem("token");
   const res = await fetch(`${API_BASE}${path}`, {
     ...options,
     headers: {
-      Authorization: `Bearer ${token}`,
       "Content-Type": "application/json",
-      ...options?.headers,
+      ...buildAuthHeaders(options?.headers),
     },
+    credentials: "include",
   });
-  if (!res.ok) throw new Error("Failed to fetch");
+  if (!res.ok) {
+    const error = await res.json().catch(() => ({ detail: "Failed to fetch" }));
+    const detail = error.detail || "Failed to fetch";
+    if (recoverFromAuthFailure(res.status, detail)) {
+      throw new Error("Session expired. Please sign in again.");
+    }
+    throw new Error(detail);
+  }
   return res.json();
 }
 
@@ -108,14 +129,14 @@ export default function NoticesPage() {
                               href={`/contracts/${item.contract_id}`}
                               className="hover:underline"
                             >
-                              {item.contract_title}
+                              {sanitizeDisplayContractName(item.contract_title) || "Untitled Contract"}
                             </Link>
                           </h3>
                           <p className="text-sm mt-1 opacity-80">
-                            {item.party_b && `Counterparty: ${item.party_b}`}
+                            {sanitizeDisplayCustomer(item.party_b) && `Counterparty: ${sanitizeDisplayCustomer(item.party_b)}`}
                           </p>
                           <div className="flex gap-3 mt-2 text-xs opacity-70">
-                            <span>Expires: {item.expiration_date}</span>
+                            <span>Expires: {isLegacyPlaceholderDate(item.expiration_date) ? "-" : item.expiration_date}</span>
                             <span>Notice deadline: {item.notice_deadline}</span>
                             <span
                               className={`font-medium ${

@@ -1,17 +1,14 @@
 """RAG chatbot service with citations."""
 
-import json
+import re
 from typing import Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_settings
 from app.services.search import hybrid_search
-from app.services.extraction import get_llm_provider
+from app.services.extraction import get_llm_provider_runtime
 
-settings = get_settings()
-
-CHAT_SYSTEM_PROMPT = """You are a contract analysis assistant for ContractSaveAI. You help users understand their contracts by answering questions based on the retrieved document context.
+CHAT_SYSTEM_PROMPT = """You are a contract analysis assistant for contract.AI. You help users understand their contracts by answering questions based on the retrieved document context.
 
 CRITICAL RULES:
 1. ONLY answer based on the provided document context below. Do NOT use knowledge outside these documents.
@@ -29,6 +26,41 @@ CONVERSATION HISTORY:
 """
 
 MIN_RETRIEVAL_SCORE = 0.1
+MIN_CONFIDENT_RETRIEVAL = 0.35
+CITATION_PATTERN = re.compile(r"\[Doc:[^\]]+\]")
+
+
+def _not_found_answer(citations: list[dict]) -> str:
+    if not citations:
+        return (
+            "Not found in documents. I could not find this information in the available documents. "
+            "You may want to check if the relevant contract pages were uploaded and processed."
+        )
+
+    source_labels = []
+    for citation in citations[:3]:
+        title = citation.get("document_title") or "Unknown Document"
+        page = citation.get("page_number") or "?"
+        source_labels.append(f"{title} (page {page})")
+
+    suggestions = ", ".join(source_labels)
+    return (
+        "Not found in documents. I could not find high-confidence evidence for this question in the available "
+        f"chunks. You may want to review: {suggestions}."
+    )
+
+
+def _attach_verified_citations(answer: str, citations: list[dict]) -> str:
+    sanitized = CITATION_PATTERN.sub("", answer or "").strip()
+    if not citations:
+        return sanitized
+
+    lines = [sanitized, "", "Sources:"]
+    for citation in citations[:5]:
+        title = citation.get("document_title") or "Unknown Document"
+        page = citation.get("page_number") if citation.get("page_number") is not None else "?"
+        lines.append(f"- [Doc: {title}, Page: {page}]")
+    return "\n".join(lines).strip()
 
 
 async def chat_with_contracts(
@@ -36,6 +68,7 @@ async def chat_with_contracts(
     tenant_id: str,
     message: str,
     contract_id: Optional[str] = None,
+    visible_contract_ids: set[str] | list[str] | None = None,
     conversation_history: list[dict] = None,
 ) -> dict:
     """
@@ -48,6 +81,7 @@ async def chat_with_contracts(
         query=message,
         search_type="hybrid",
         limit=10,
+        visible_contract_ids=visible_contract_ids,
     )
 
     # Filter by contract if specified
@@ -59,8 +93,9 @@ async def chat_with_contracts(
 
     # Calculate retrieval confidence
     if search_results:
+        top_hits = search_results[:5]
         retrieval_confidence = min(
-            sum(r.get("score", 0) for r in search_results[:5]) / 5,
+            sum(r.get("score", 0) for r in top_hits) / max(len(top_hits), 1),
             1.0,
         )
     else:
@@ -93,6 +128,14 @@ async def chat_with_contracts(
 
     context = "\n\n---\n\n".join(context_parts) if context_parts else "No relevant documents found."
 
+    if not search_results or retrieval_confidence < MIN_CONFIDENT_RETRIEVAL:
+        return {
+            "answer": _not_found_answer(citations),
+            "citations": citations[:3] if search_results else [],
+            "retrieval_confidence": retrieval_confidence,
+            "model_used": "retrieval-only",
+        }
+
     # Step 3: Build conversation history
     history_text = ""
     if conversation_history:
@@ -102,8 +145,7 @@ async def chat_with_contracts(
             history_text += f"{role.upper()}: {content}\n"
 
     # Step 4: Generate answer using LLM
-    llm = get_llm_provider()
-    model_name = settings.LLM_MODEL if settings.LLM_PROVIDER != "mock" else "mock-v1"
+    llm, _, model_name = get_llm_provider_runtime()
 
     full_prompt = CHAT_SYSTEM_PROMPT.format(
         context=context,
@@ -111,26 +153,10 @@ async def chat_with_contracts(
     ) + f"\n\nUSER QUESTION: {message}\n\nASSISTANT:"
 
     try:
-        answer = llm.complete(full_prompt, max_tokens=2048)
+        raw_answer = llm.complete(full_prompt, max_tokens=2048)
+        answer = _attach_verified_citations(raw_answer, citations)
     except Exception as e:
         answer = f"I encountered an error while processing your question. Please try again. Error: {str(e)}"
-
-    # Step 5: Handle low confidence
-    if retrieval_confidence < 0.2 and search_results:
-        answer = (
-            "I found some potentially relevant content but my confidence is low. "
-            "Here's what I found:\n\n" + answer +
-            "\n\n*Note: This answer may be incomplete. Consider checking the original documents directly.*"
-        )
-    elif not search_results:
-        answer = (
-            "I could not find any relevant information in the available documents "
-            "to answer your question. Please try:\n"
-            "- Rephrasing your question\n"
-            "- Checking if the relevant documents have been uploaded\n"
-            "- Searching for specific terms in the search page"
-        )
-        citations = []
 
     return {
         "answer": answer,

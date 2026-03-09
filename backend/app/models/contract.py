@@ -66,6 +66,9 @@ class Contract(Base):
     __table_args__ = (
         Index("ix_contracts_tenant_status", "tenant_id", "status"),
         Index("ix_contracts_tenant_type", "tenant_id", "contract_type"),
+        Index("ix_contracts_tenant_created", "tenant_id", "created_at"),
+        Index("ix_contracts_tenant_updated", "tenant_id", "updated_at"),
+        Index("ix_contracts_tenant_expiration", "tenant_id", "expiration_date"),
     )
 
     # Relationships
@@ -75,4 +78,5 @@ class Contract(Base):
     milestones = relationship("Milestone", back_populates="contract", lazy="selectin")
     deliverables = relationship("Deliverable", back_populates="contract", lazy="selectin")
     obligations = relationship("Obligation", back_populates="contract", lazy="selectin")
+    approval_workflows = relationship("ContractApprovalWorkflow", back_populates="contract", lazy="selectin")
     parent = relationship("Contract", remote_side="Contract.id", lazy="selectin")

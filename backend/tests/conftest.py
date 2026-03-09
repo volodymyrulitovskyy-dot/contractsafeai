@@ -12,3 +12,9 @@ os.environ["LLM_PROVIDER"] = "mock"
 os.environ["EMBEDDING_PROVIDER"] = "mock"
 os.environ["S3_ENDPOINT_URL"] = "http://localhost:9000"
 os.environ["LOG_LEVEL"] = "WARNING"
+
+# Ensure a clean SQLite database for each pytest invocation.
+for suffix in ("", "-wal", "-shm"):
+    db_path = f"./test.db{suffix}"
+    if os.path.exists(db_path):
+        os.remove(db_path)

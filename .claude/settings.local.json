@@ -1,0 +1,21 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(grep -E \"\\\\.py$\")",
+      "Bash(python -c \"import ast; ast.parse\\(open\\(''backend/app/services/extraction.py''\\).read\\(\\)\\); print\\(''extraction.py OK''\\)\")",
+      "Bash(python -c \"import ast; ast.parse\\(open\\(''backend/app/services/ingestion.py''\\).read\\(\\)\\); print\\(''ingestion.py OK''\\)\")",
+      "Bash(python -c \"import ast; ast.parse\\(open\\(''backend/app/workers/ingestion_worker.py''\\).read\\(\\)\\); print\\(''ingestion_worker.py OK''\\)\")",
+      "Bash(python -c \"import ast; ast.parse\\(open\\(''backend/app/api/v1/endpoints/documents.py''\\).read\\(\\)\\); print\\(''documents.py OK''\\)\")",
+      "Bash(pip install -r requirements.txt --quiet)",
+      "Bash(docker compose up --build)",
+      "Bash(docker compose exec backend env)",
+      "Bash(python -c \":*)",
+      "Bash(docker compose up -d backend worker --force-recreate)",
+      "Bash(docker compose -f \"c:/Users/vovan/OneDrive/Desktop/ContractSaveAI/docker-compose.yml\" logs backend --tail 20)",
+      "Bash(docker compose config)",
+      "Bash(docker compose config --format json)",
+      "Bash(python -c \"import sys,json; d=json.load\\(sys.stdin\\); print\\(repr\\(d[''services''][''backend''][''environment''].get\\(''ANTHROPIC_API_KEY'',''MISSING''\\)\\)\\)\")",
+      "Bash(docker compose --env-file .env config)"
+    ]
+  }
+}

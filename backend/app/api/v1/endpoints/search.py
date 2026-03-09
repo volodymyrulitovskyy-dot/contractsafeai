@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.core.placeholder_data import is_placeholder_contract_name
 from app.middleware.auth import get_current_user, CurrentUser
 from app.schemas.search import (
     SearchRequest, SearchResponse, SearchResult,
@@ -11,6 +12,10 @@ from app.schemas.search import (
 )
 from app.services.search import hybrid_search
 from app.services.chat import chat_with_contracts
+from app.services.contract_access import (
+    assert_contract_access_or_404,
+    get_visible_contract_ids_for_user,
+)
 
 router = APIRouter(tags=["search"])
 
@@ -22,6 +27,7 @@ async def search_contracts(
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """Hybrid search across contracts and documents."""
+    visible_contract_ids = await get_visible_contract_ids_for_user(db, current_user)
     results = await hybrid_search(
         db=db,
         tenant_id=current_user.tenant_id,
@@ -31,13 +37,18 @@ async def search_contracts(
         statuses=request.statuses or None,
         limit=request.page_size,
         offset=(request.page - 1) * request.page_size,
+        visible_contract_ids=visible_contract_ids,
     )
 
     search_results = [
         SearchResult(
             contract_id=r.get("contract_id", ""),
             document_id=r.get("document_id", ""),
-            title=r.get("document_title", ""),
+            title=(
+                "Untitled Contract"
+                if is_placeholder_contract_name(r.get("document_title", ""))
+                else r.get("document_title", "")
+            ),
             contract_type=r.get("contract_type"),
             snippet=r.get("content", "")[:300],
             page_number=r.get("page_number"),
@@ -61,11 +72,15 @@ async def chat(
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """RAG-powered contract Q&A with citations."""
+    if request.contract_id:
+        await assert_contract_access_or_404(db, current_user, request.contract_id)
+    visible_contract_ids = await get_visible_contract_ids_for_user(db, current_user)
     result = await chat_with_contracts(
         db=db,
         tenant_id=current_user.tenant_id,
         message=request.message,
         contract_id=request.contract_id,
+        visible_contract_ids=visible_contract_ids,
         conversation_history=[
             {"role": m.role, "content": m.content}
             for m in request.conversation_history

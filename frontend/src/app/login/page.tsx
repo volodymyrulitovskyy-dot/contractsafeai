@@ -1,11 +1,16 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { login } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
-import { isAuth0Enabled, startAuth0GoogleLogin } from "@/lib/auth0";
+import {
+  getAuth0ConfigurationWarning,
+  isAuth0Enabled,
+  startAuth0GoogleLogin,
+} from "@/lib/auth0";
+import GoogleAuthButton from "@/components/auth/GoogleAuthButton";
 import toast from "react-hot-toast";
 
 export default function LoginPage() {
@@ -14,9 +19,28 @@ export default function LoginPage() {
   const authMode = (process.env.NEXT_PUBLIC_AUTH_MODE || "local").trim().toLowerCase();
   const localAuthEnabled = authMode === "local" || authMode === "hybrid";
   const auth0Enabled = isAuth0Enabled();
+  const auth0Warning = getAuth0ConfigurationWarning();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      const reason = new URLSearchParams(window.location.search).get("reason");
+      if (reason === "session_expired") {
+        toast.error("Session expired. Please sign in again.");
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      const reason = new URLSearchParams(window.location.search).get("reason");
+      if (reason === "session_expired") {
+        window.history.replaceState({}, "", "/login");
+      }
+    }
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -51,19 +75,21 @@ export default function LoginPage() {
     <div className="min-h-screen flex items-center justify-center bg-gray-50">
       <div className="max-w-md w-full space-y-8">
         <div className="text-center">
-          <h1 className="text-3xl font-bold text-gray-900">ContractSaveAI</h1>
+          <h1 className="text-3xl font-bold text-gray-900">contract.AI</h1>
           <p className="mt-2 text-gray-600">Sign in to your account</p>
         </div>
         <div className="mt-8 space-y-6 bg-white p-8 rounded-xl shadow-sm">
+          {auth0Warning && (
+            <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+              {auth0Warning}
+            </p>
+          )}
+
           {auth0Enabled && (
-            <button
-              type="button"
+            <GoogleAuthButton
               onClick={handleGoogleLogin}
               disabled={loading}
-              className="w-full flex justify-center py-2.5 px-4 border border-gray-300 rounded-lg shadow-sm text-sm font-medium text-gray-800 bg-white hover:bg-gray-50 disabled:opacity-50"
-            >
-              Continue with Google
-            </button>
+            />
           )}
 
           {auth0Enabled && localAuthEnabled && (
@@ -79,7 +105,9 @@ export default function LoginPage() {
 
           {!localAuthEnabled && (
             <p className="text-sm text-center text-gray-600">
-              Email/password login is disabled. Use Google sign-in above.
+              {auth0Enabled
+                ? "Email/password login is disabled. Use Google sign-in above."
+                : "Email/password login is disabled and Auth0 is not configured."}
             </p>
           )}
 

@@ -1,25 +1,32 @@
 "use client";
 
-import { useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import AppShell from "@/components/layout/AppShell";
 import { searchContracts } from "@/lib/api";
+import { sanitizeDisplayContractName } from "@/lib/utils";
 import toast from "react-hot-toast";
 
-export default function SearchPage() {
+function SearchPageContent() {
+  const searchParams = useSearchParams();
   const [query, setQuery] = useState("");
   const [searchType, setSearchType] = useState("hybrid");
   const [results, setResults] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
   const [searched, setSearched] = useState(false);
 
-  const handleSearch = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!query.trim()) return;
+  const runSearch = async (queryValue: string, typeValue: string) => {
+    const normalized = queryValue.trim();
+    if (!normalized) {
+      setResults([]);
+      setSearched(false);
+      return;
+    }
     setLoading(true);
     setSearched(true);
     try {
-      const res = await searchContracts(query, searchType);
+      const res = await searchContracts(normalized, typeValue);
       setResults(res.results);
     } catch (err: any) {
       toast.error(err.message);
@@ -27,6 +34,26 @@ export default function SearchPage() {
       setLoading(false);
     }
   };
+
+  const handleSearch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await runSearch(query, searchType);
+  };
+
+  useEffect(() => {
+    const q = (searchParams.get("q") || "").trim();
+    const type = (searchParams.get("type") || "hybrid").toLowerCase();
+    const normalizedType = ["hybrid", "keyword", "semantic"].includes(type) ? type : "hybrid";
+    setQuery(q);
+    setSearchType(normalizedType);
+    if (q) {
+      runSearch(q, normalizedType);
+    } else {
+      setResults([]);
+      setSearched(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams]);
 
   return (
     <AppShell>
@@ -76,12 +103,16 @@ export default function SearchPage() {
               <div key={i} className="bg-white rounded-xl shadow-sm p-5 hover:shadow-md transition-shadow">
                 <div className="flex items-start justify-between">
                   <div className="flex-1">
-                    <Link
-                      href={`/contracts/${r.contract_id}`}
-                      className="text-primary-600 hover:text-primary-800 font-medium"
-                    >
-                      {r.title}
-                    </Link>
+                    {r.contract_id ? (
+                      <Link
+                        href={`/contracts/${r.contract_id}`}
+                        className="text-primary-600 hover:text-primary-800 font-medium"
+                      >
+                        {sanitizeDisplayContractName(r.title) || "Contract result"}
+                      </Link>
+                    ) : (
+                      <span className="font-medium text-slate-900">{sanitizeDisplayContractName(r.title) || "Search result"}</span>
+                    )}
                     {r.contract_type && (
                       <span className="ml-2 text-xs bg-gray-100 px-2 py-0.5 rounded">
                         {r.contract_type}
@@ -104,5 +135,13 @@ export default function SearchPage() {
         )}
       </div>
     </AppShell>
+  );
+}
+
+export default function SearchPage() {
+  return (
+    <Suspense fallback={<AppShell><div className="py-8 text-sm text-gray-500">Loading search...</div></AppShell>}>
+      <SearchPageContent />
+    </Suspense>
   );
 }

@@ -5,7 +5,12 @@ import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { signup } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
-import { isAuth0Enabled, startAuth0GoogleLogin } from "@/lib/auth0";
+import {
+  getAuth0ConfigurationWarning,
+  isAuth0Enabled,
+  startAuth0GoogleLogin,
+} from "@/lib/auth0";
+import GoogleAuthButton from "@/components/auth/GoogleAuthButton";
 import toast from "react-hot-toast";
 
 export default function SignupPage() {
@@ -14,6 +19,7 @@ export default function SignupPage() {
   const authMode = (process.env.NEXT_PUBLIC_AUTH_MODE || "local").trim().toLowerCase();
   const localAuthEnabled = authMode === "local" || authMode === "hybrid";
   const auth0Enabled = isAuth0Enabled();
+  const auth0Warning = getAuth0ConfigurationWarning();
   const [form, setForm] = useState({
     email: "",
     password: "",
@@ -61,10 +67,16 @@ export default function SignupPage() {
     <div className="min-h-screen flex items-center justify-center bg-gray-50">
       <div className="max-w-md w-full space-y-8">
         <div className="text-center">
-          <h1 className="text-3xl font-bold text-gray-900">ContractSaveAI</h1>
+          <h1 className="text-3xl font-bold text-gray-900">contract.AI</h1>
           <p className="mt-2 text-gray-600">Create your account</p>
         </div>
         <div className="mt-8 space-y-6 bg-white p-8 rounded-xl shadow-sm">
+          {auth0Warning && (
+            <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+              {auth0Warning}
+            </p>
+          )}
+
           {auth0Enabled && (
             <div>
               <label className="block text-sm font-medium text-gray-700">Organization (used on first login)</label>
@@ -78,14 +90,10 @@ export default function SignupPage() {
           )}
 
           {auth0Enabled && (
-            <button
-              type="button"
+            <GoogleAuthButton
               onClick={handleGoogleSignup}
               disabled={loading}
-              className="w-full flex justify-center py-2.5 px-4 border border-gray-300 rounded-lg shadow-sm text-sm font-medium text-gray-800 bg-white hover:bg-gray-50 disabled:opacity-50"
-            >
-              Continue with Google
-            </button>
+            />
           )}
 
           {auth0Enabled && localAuthEnabled && (
@@ -101,7 +109,9 @@ export default function SignupPage() {
 
           {!localAuthEnabled && (
             <p className="text-sm text-center text-gray-600">
-              Email/password signup is disabled. Use Google sign-in above.
+              {auth0Enabled
+                ? "Email/password signup is disabled. Use Google sign-in above."
+                : "Email/password signup is disabled and Auth0 is not configured."}
             </p>
           )}
 

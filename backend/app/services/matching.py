@@ -1,5 +1,6 @@
 """Contract matching & canonicalization service."""
 
+import re
 from typing import Optional
 from sqlalchemy import select, func, or_
 from sqlalchemy.orm import Session
@@ -7,6 +8,8 @@ from sqlalchemy.orm import Session
 from app.models.contract import Contract
 from app.models.document import ContractDocument
 from app.models.review import ReviewTask
+from app.schemas.events import ReviewRequiredEvent
+from app.services.event_bus import publish_pipeline_event
 
 
 def match_document_to_contract(
@@ -114,6 +117,7 @@ def check_duplicate(db: Session, tenant_id: str, file_hash: str, filename: str) 
         .filter(
             ContractDocument.tenant_id == tenant_id,
             ContractDocument.file_hash == file_hash,
+            ContractDocument.filename == filename,
         )
         .first()
     )
@@ -141,20 +145,31 @@ def _create_new_contract(
 
 def _generate_title(filename: str, party_a: str, party_b: str, doc_type: str) -> str:
     """Generate a readable contract title."""
-    parts = []
-    if doc_type and doc_type != "other":
-        parts.append(doc_type.upper())
+    filename_title = _filename_title(filename)
+    if filename_title:
+        return filename_title
+
+    normalized_type = (doc_type or "").strip().lower()
+    type_label = {
+        "msa": "MSA",
+        "sow": "SOW",
+        "amendment": "Amendment",
+        "order_form": "Order Form",
+        "nda": "NDA",
+    }.get(normalized_type, "")
+
+    if party_a and party_b and type_label:
+        return f"{party_a} - {party_b} {type_label}"[:180]
     if party_a and party_b:
-        parts.append(f"{party_a} ↔ {party_b}")
-    elif party_a:
-        parts.append(party_a)
+        return f"{party_a} - {party_b} Contract"[:180]
+    if party_a and type_label:
+        return f"{party_a} {type_label}"[:180]
+    if party_a:
+        return f"{party_a} Contract"[:180]
+    if type_label:
+        return f"Untitled {type_label}"[:180]
 
-    if parts:
-        return " - ".join(parts)
-
-    # Fallback to filename
-    name = filename.rsplit(".", 1)[0]
-    return name.replace("_", " ").replace("-", " ").title()
+    return "Untitled Contract"
 
 
 def _create_match_review(
@@ -180,6 +195,16 @@ def _create_match_review(
         },
     )
     db.add(review)
+    publish_pipeline_event(
+        ReviewRequiredEvent(
+            tenant_id=tenant_id,
+            document_id=document_id,
+            contract_id=matched_contract_id,
+            review_type="matching",
+            priority="medium",
+            reason=f"Matching confidence {confidence:.2f} via {method}",
+        )
+    )
 
 
 def _create_merge_review(
@@ -204,6 +229,16 @@ def _create_merge_review(
         },
     )
     db.add(review)
+    publish_pipeline_event(
+        ReviewRequiredEvent(
+            tenant_id=tenant_id,
+            document_id=document_id,
+            contract_id=new_contract_id,
+            review_type="merge_suggestion",
+            priority="low",
+            reason="Potential duplicate contract candidates detected",
+        )
+    )
 
 
 def _normalize_filename(filename: str) -> str:
@@ -212,6 +247,72 @@ def _normalize_filename(filename: str) -> str:
     for char in "_-()[]{}":
         name = name.replace(char, " ")
     return " ".join(name.split())
+
+
+_GENERIC_FILENAME_TOKENS = {
+    "scan",
+    "scanned",
+    "document",
+    "doc",
+    "copy",
+    "file",
+    "upload",
+    "version",
+    "v1",
+    "v2",
+    "v3",
+    "signed",
+    "unsigned",
+    "final",
+    "draft",
+    "img",
+    "image",
+    "page",
+}
+_ACRONYMS = {"msa", "sow", "nda", "po"}
+
+
+def _filename_title(filename: str) -> str | None:
+    if not filename:
+        return None
+
+    stem = filename.rsplit(".", 1)[0]
+    stem = stem.split("/")[-1].split("\\")[-1]
+    stem = re.sub(r"[_\-]+", " ", stem)
+    stem = re.sub(r"\s+", " ", stem).strip()
+    if not stem:
+        return None
+
+    normalized = stem.lower()
+    if re.match(r"^page\s+\d+\s*(?:of\s+\d+)?$", normalized):
+        return None
+
+    raw_tokens = re.findall(r"[A-Za-z0-9&']+", stem)
+    if not raw_tokens:
+        return None
+
+    meaningful_tokens = [
+        token for token in raw_tokens
+        if token.lower() not in _GENERIC_FILENAME_TOKENS
+        and not token.isdigit()
+    ]
+    tokens = meaningful_tokens if len(meaningful_tokens) >= 2 else raw_tokens
+    if len(tokens) < 2:
+        return None
+
+    rendered_tokens = []
+    for token in tokens[:24]:
+        lower = token.lower()
+        if lower in _ACRONYMS:
+            rendered_tokens.append(lower.upper())
+        elif token.isupper() and len(token) <= 5:
+            rendered_tokens.append(token)
+        else:
+            rendered_tokens.append(token.capitalize())
+    title = " ".join(rendered_tokens).strip()
+    if len(title) < 5:
+        return None
+    return title[:180]
 
 
 def _string_similarity(a: str, b: str) -> float:
@@ -225,3 +326,4 @@ def _string_similarity(a: str, b: str) -> float:
     intersection = words_a & words_b
     union = words_a | words_b
     return len(intersection) / len(union) if union else 0.0
+

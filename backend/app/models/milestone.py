@@ -45,6 +45,7 @@ class Milestone(Base):
 
     __table_args__ = (
         Index("ix_milestones_tenant_contract", "tenant_id", "contract_id"),
+        Index("ix_milestones_tenant_due_status", "tenant_id", "due_date", "status"),
     )
 
     contract = relationship("Contract", back_populates="milestones")

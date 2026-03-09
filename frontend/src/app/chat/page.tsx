@@ -90,7 +90,7 @@ export default function ChatPage() {
             <div className="text-center text-gray-400 py-12">
               <p className="text-lg">Ask questions about your contracts</p>
               <p className="text-sm mt-2">
-                Try: &ldquo;What are the payment terms in our MSA?&rdquo; or &ldquo;When does our contract with Acme expire?&rdquo;
+                Try: &ldquo;What are the payment terms in this contract?&rdquo; or &ldquo;When does this customer agreement expire?&rdquo;
               </p>
             </div>
           )}

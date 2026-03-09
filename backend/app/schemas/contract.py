@@ -149,6 +149,8 @@ class ContractResponse(BaseModel):
 class ContractListResponse(BaseModel):
     id: str
     title: str
+    contract_name: Optional[str] = None
+    customer_name: Optional[str] = None
     contract_type: Optional[str] = None
     status: str
     party_a: Optional[str] = None

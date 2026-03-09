@@ -52,6 +52,13 @@ Important values:
 - `CORS_ORIGINS=https://<frontend-domain>`
 - `JWT_SECRET_KEY` (strong random secret)
 - `GOOGLE_SERVICE_ACCOUNT_JSON` for Google Drive folder sync
+- `ENVIRONMENT=production`
+- `HTTPS_ONLY=true`
+- `SECURITY_HEADERS_ENABLED=true`
+- `AUTH_COOKIE_SECURE=true`
+- `AUTH_COOKIE_SAMESITE=none`
+- `AUTH_COOKIE_NAME=contract_ai_session`
+- `AUTH_COOKIE_MAX_AGE_SECONDS=3600`
 
 For high-volume sync (1000+ docs), use `SOURCE_SYNC_MODE=queue` and run an external worker process that listens to Redis.
 
@@ -77,6 +84,9 @@ npx vercel@latest env add CORS_ORIGINS production --cwd backend
 npx vercel@latest env add GOOGLE_SERVICE_ACCOUNT_JSON production --cwd backend
 npx vercel@latest env add LLM_PROVIDER production --cwd backend
 npx vercel@latest env add EMBEDDING_PROVIDER production --cwd backend
+npx vercel@latest env add OPENAI_API_KEY production --cwd backend
+npx vercel@latest env add LLM_MODEL production --cwd backend
+npx vercel@latest env add EMBEDDING_MODEL production --cwd backend
 npx vercel@latest deploy --cwd backend --prod
 ```
 
@@ -122,6 +132,7 @@ npx vercel@latest deploy --cwd frontend --prod
    - `AUTH0_DOMAIN=<YOUR_AUTH0_DOMAIN>`
    - `AUTH0_CLIENT_ID=<YOUR_AUTH0_CLIENT_ID>`
    - `AUTH0_AUDIENCE=<YOUR_AUTH0_API_AUDIENCE>` (optional)
+   - `AUTH_ADMIN_EMAILS=volodymyr.ulitovskyy@gmail.com` (comma-separated allowlist)
 
 ## 6. Verify Online Portal
 
@@ -137,3 +148,20 @@ Open frontend URL and test:
 2. Upload a PDF
 3. Search/chat
 4. Start source sync from Contracts page using Google Drive folder URL or desktop/server path
+
+## 7. AWS Security Baseline (Optional but Recommended)
+
+To provision production-grade security controls (WAF + SIEM archive + KMS + backups):
+
+```bash
+cd infrastructure/aws-security
+terraform init
+terraform plan \
+  -var="environment=production" \
+  -var="aws_region=us-east-1" \
+  -var="cloudfront_distribution_arn=arn:aws:cloudfront::<account-id>:distribution/<dist-id>" \
+  -var='protected_resource_arns=["arn:aws:rds:us-east-1:<account-id>:db:<db-id>"]'
+terraform apply
+```
+
+See `infrastructure/aws-security/README.md` for full variable details.

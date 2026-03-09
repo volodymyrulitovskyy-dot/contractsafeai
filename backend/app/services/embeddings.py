@@ -60,6 +60,33 @@ class MockEmbeddingProvider(EmbeddingProvider):
 
 
 def get_embedding_provider() -> EmbeddingProvider:
-    if settings.EMBEDDING_PROVIDER == "openai" and settings.OPENAI_API_KEY:
-        return OpenAIEmbeddingProvider()
-    return MockEmbeddingProvider()
+    provider, _ = get_embedding_provider_runtime()
+    return provider
+
+
+def resolve_embedding_runtime() -> str:
+    configured_provider = (settings.EMBEDDING_PROVIDER or "").strip().lower()
+    if configured_provider == "openai" and settings.OPENAI_API_KEY:
+        return "openai"
+    if configured_provider == "mock":
+        return "mock"
+    if settings.OPENAI_API_KEY:
+        return "openai"
+    return "mock"
+
+
+def get_embedding_provider_runtime() -> tuple[EmbeddingProvider, str]:
+    provider_name = resolve_embedding_runtime()
+    if provider_name == "openai":
+        return OpenAIEmbeddingProvider(), provider_name
+    return MockEmbeddingProvider(), provider_name
+
+
+def get_embedding_runtime_info() -> dict:
+    provider_name = resolve_embedding_runtime()
+    return {
+        "provider": provider_name,
+        "configured_provider": (settings.EMBEDDING_PROVIDER or "mock").strip().lower(),
+        "api_key_present": bool(settings.OPENAI_API_KEY),
+        "using_mock": provider_name == "mock",
+    }

@@ -44,4 +44,8 @@ class Obligation(Base):
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
     )
 
+    __table_args__ = (
+        Index("ix_obligations_tenant_due_status", "tenant_id", "due_date", "status"),
+    )
+
     contract = relationship("Contract", back_populates="obligations")

@@ -5,19 +5,43 @@ from collections import defaultdict
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.placeholder_data import (
+    is_placeholder_contract_name,
+    is_placeholder_customer,
+    is_placeholder_effective_date,
+    is_placeholder_expiration_date,
+    is_placeholder_payment_terms,
+    is_placeholder_total_value,
+    pick_first_non_placeholder,
+)
 from app.models.contract import Contract
 from app.models.milestone import Milestone
 from app.models.deliverable import Deliverable
 
 
-async def get_renewal_dashboard(db: AsyncSession, tenant_id: str) -> dict:
+async def get_renewal_dashboard(
+    db: AsyncSession,
+    tenant_id: str,
+    visible_contract_ids: set[str] | list[str] | None = None,
+) -> dict:
     """Renewal forecast timeline and auto-renewal detection."""
-    result = await db.execute(
-        select(Contract).where(
-            Contract.tenant_id == tenant_id,
-            Contract.status.in_(["active", "pending_review"]),
-        )
+    query = select(Contract).where(
+        Contract.tenant_id == tenant_id,
+        Contract.status.in_(["active", "pending_review"]),
     )
+    if visible_contract_ids is not None:
+        visible_ids = [cid for cid in visible_contract_ids if cid]
+        if not visible_ids:
+            return {
+                "upcoming_renewals": [],
+                "auto_renew_count": 0,
+                "at_risk": [],
+                "total_active": 0,
+                "renewal_forecast": {},
+            }
+        query = query.where(Contract.id.in_(visible_ids))
+
+    result = await db.execute(query)
     contracts = result.scalars().all()
 
     renewals = []
@@ -26,16 +50,30 @@ async def get_renewal_dashboard(db: AsyncSession, tenant_id: str) -> dict:
     today = date.today()
 
     for c in contracts:
-        if c.expiration_date:
-            days_until = (c.expiration_date - today).days
+        is_legacy_identity = (
+            is_placeholder_contract_name(c.title)
+            or is_placeholder_customer(c.party_b)
+            or is_placeholder_customer(c.party_a)
+        )
+        expiration_date = c.expiration_date
+        if is_legacy_identity and is_placeholder_expiration_date(expiration_date):
+            expiration_date = None
+
+        if expiration_date:
+            days_until = (expiration_date - today).days
+            display_title = c.title if not is_placeholder_contract_name(c.title) else "Untitled Contract"
+            display_customer = pick_first_non_placeholder([c.party_b, c.party_a], is_placeholder_customer)
+            total_value = None
+            if not (is_placeholder_total_value(c.total_value) and is_placeholder_payment_terms(c.payment_terms)):
+                total_value = c.total_value
             entry = {
                 "contract_id": c.id,
-                "title": c.title,
-                "party_b": c.party_b,
-                "expiration_date": str(c.expiration_date),
+                "title": display_title,
+                "party_b": display_customer,
+                "expiration_date": str(expiration_date),
                 "days_until_expiry": days_until,
                 "auto_renew": c.auto_renew,
-                "total_value": c.total_value,
+                "total_value": total_value,
                 "notice_period_days": c.notice_period_days,
             }
 
@@ -55,10 +93,20 @@ async def get_renewal_dashboard(db: AsyncSession, tenant_id: str) -> dict:
     # Monthly renewal forecast
     forecast = defaultdict(lambda: {"count": 0, "value": 0})
     for c in contracts:
-        if c.expiration_date and c.expiration_date >= today:
-            month_key = c.expiration_date.strftime("%Y-%m")
+        is_legacy_identity = (
+            is_placeholder_contract_name(c.title)
+            or is_placeholder_customer(c.party_b)
+            or is_placeholder_customer(c.party_a)
+        )
+        expiration_date = c.expiration_date
+        if is_legacy_identity and is_placeholder_expiration_date(expiration_date):
+            expiration_date = None
+
+        if expiration_date and expiration_date >= today:
+            month_key = expiration_date.strftime("%Y-%m")
             forecast[month_key]["count"] += 1
-            forecast[month_key]["value"] += c.total_value or 0
+            if not (is_placeholder_total_value(c.total_value) and is_placeholder_payment_terms(c.payment_terms)):
+                forecast[month_key]["value"] += c.total_value or 0
 
     return {
         "upcoming_renewals": renewals,
@@ -69,13 +117,27 @@ async def get_renewal_dashboard(db: AsyncSession, tenant_id: str) -> dict:
     }
 
 
-async def get_spend_dashboard(db: AsyncSession, tenant_id: str) -> dict:
+async def get_spend_dashboard(
+    db: AsyncSession,
+    tenant_id: str,
+    visible_contract_ids: set[str] | list[str] | None = None,
+) -> dict:
     """Aggregate spend by vendor and category."""
-    result = await db.execute(
-        select(Contract).where(
-            Contract.tenant_id == tenant_id,
-        )
+    query = select(Contract).where(
+        Contract.tenant_id == tenant_id,
     )
+    if visible_contract_ids is not None:
+        visible_ids = [cid for cid in visible_contract_ids if cid]
+        if not visible_ids:
+            return {
+                "total_spend": 0,
+                "total_contracts": 0,
+                "by_vendor": [],
+                "by_type": {},
+            }
+        query = query.where(Contract.id.in_(visible_ids))
+
+    result = await db.execute(query)
     contracts = result.scalars().all()
 
     # Spend by vendor (party_b)
@@ -84,13 +146,14 @@ async def get_spend_dashboard(db: AsyncSession, tenant_id: str) -> dict:
     total_spend = 0
 
     for c in contracts:
-        value = c.total_value or 0
+        value = 0 if (is_placeholder_total_value(c.total_value) and is_placeholder_payment_terms(c.payment_terms)) else (c.total_value or 0)
         total_spend += value
-        vendor = c.party_b or "Unknown"
+        vendor = pick_first_non_placeholder([c.party_b, c.party_a], is_placeholder_customer) or "Unknown"
+        contract_title = c.title if not is_placeholder_contract_name(c.title) else "Untitled Contract"
         by_vendor[vendor]["total"] += value
         by_vendor[vendor]["count"] += 1
         by_vendor[vendor]["contracts"].append({
-            "id": c.id, "title": c.title, "value": value,
+            "id": c.id, "title": contract_title, "value": value,
         })
 
         ctype = c.contract_type or "other"
@@ -111,16 +174,30 @@ async def get_spend_dashboard(db: AsyncSession, tenant_id: str) -> dict:
     }
 
 
-async def get_revenue_dashboard(db: AsyncSession, tenant_id: str) -> dict:
+async def get_revenue_dashboard(
+    db: AsyncSession,
+    tenant_id: str,
+    visible_contract_ids: set[str] | list[str] | None = None,
+) -> dict:
     """Revenue milestone schedule and timeline."""
-    result = await db.execute(
-        select(Milestone, Contract).join(
-            Contract, Contract.id == Milestone.contract_id
-        ).where(
-            Milestone.tenant_id == tenant_id,
-            Milestone.milestone_type.in_(["revenue", "billing"]),
-        )
+    query = select(Milestone, Contract).join(
+        Contract, Contract.id == Milestone.contract_id
+    ).where(
+        Milestone.tenant_id == tenant_id,
+        Milestone.milestone_type.in_(["revenue", "billing"]),
     )
+    if visible_contract_ids is not None:
+        visible_ids = [cid for cid in visible_contract_ids if cid]
+        if not visible_ids:
+            return {
+                "timeline": [],
+                "total_revenue": 0,
+                "by_month": {},
+                "milestone_count": 0,
+            }
+        query = query.where(Contract.id.in_(visible_ids))
+
+    result = await db.execute(query)
     rows = result.all()
 
     timeline = []
@@ -128,11 +205,12 @@ async def get_revenue_dashboard(db: AsyncSession, tenant_id: str) -> dict:
     by_month = defaultdict(float)
 
     for milestone, contract in rows:
+        contract_title = contract.title if not is_placeholder_contract_name(contract.title) else "Untitled Contract"
         entry = {
             "milestone_id": milestone.id,
             "title": milestone.title,
             "contract_id": contract.id,
-            "contract_title": contract.title,
+            "contract_title": contract_title,
             "due_date": str(milestone.due_date) if milestone.due_date else None,
             "amount": milestone.amount,
             "currency": milestone.currency,

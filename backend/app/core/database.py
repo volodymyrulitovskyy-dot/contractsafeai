@@ -8,14 +8,24 @@ from app.core.config import get_settings
 settings = get_settings()
 
 # Async engine for FastAPI
-async_engine_kwargs = {
-    "echo": settings.DEBUG,
-    "pool_size": 20,
-    "max_overflow": 10,
-    "pool_pre_ping": True,
-}
+is_async_sqlite = settings.DATABASE_URL.startswith("sqlite")
+async_engine_kwargs = {"echo": settings.DEBUG}
+if not is_async_sqlite:
+    async_engine_kwargs.update(
+        {
+            "pool_size": settings.DB_ASYNC_POOL_SIZE,
+            "max_overflow": settings.DB_ASYNC_MAX_OVERFLOW,
+            "pool_timeout": settings.DB_ASYNC_POOL_TIMEOUT_SECONDS,
+            "pool_recycle": settings.DB_ASYNC_POOL_RECYCLE_SECONDS,
+            "pool_pre_ping": True,
+        }
+    )
+
 if settings.DATABASE_URL.startswith("postgresql+asyncpg://"):
     async_engine_kwargs["connect_args"] = {"statement_cache_size": 0}
+elif settings.DATABASE_URL.startswith("postgresql+psycopg://") or settings.DATABASE_URL.startswith("postgresql://"):
+    # PgBouncer transaction pooling is incompatible with prepared statements.
+    async_engine_kwargs["connect_args"] = {"prepare_threshold": None}
 
 async_engine = create_async_engine(settings.DATABASE_URL, **async_engine_kwargs)
 
@@ -26,13 +36,25 @@ AsyncSessionLocal = async_sessionmaker(
 )
 
 # Sync engine for RQ workers
-sync_engine = create_engine(
-    settings.DATABASE_URL_SYNC,
-    echo=settings.DEBUG,
-    pool_size=10,
-    max_overflow=5,
-    pool_pre_ping=True,
-)
+is_sync_sqlite = settings.DATABASE_URL_SYNC.startswith("sqlite")
+sync_engine_kwargs = {"echo": settings.DEBUG}
+if not is_sync_sqlite:
+    sync_engine_kwargs.update(
+        {
+            "pool_size": settings.DB_SYNC_POOL_SIZE,
+            "max_overflow": settings.DB_SYNC_MAX_OVERFLOW,
+            "pool_timeout": settings.DB_SYNC_POOL_TIMEOUT_SECONDS,
+            "pool_recycle": settings.DB_SYNC_POOL_RECYCLE_SECONDS,
+            "pool_pre_ping": True,
+        }
+    )
+
+if settings.DATABASE_URL_SYNC.startswith("postgresql+psycopg://") or settings.DATABASE_URL_SYNC.startswith("postgresql://"):
+    sync_engine_kwargs["connect_args"] = {"prepare_threshold": None}
+elif settings.DATABASE_URL_SYNC.startswith("sqlite"):
+    sync_engine_kwargs["connect_args"] = {"check_same_thread": False}
+
+sync_engine = create_engine(settings.DATABASE_URL_SYNC, **sync_engine_kwargs)
 
 
 class Base(DeclarativeBase):

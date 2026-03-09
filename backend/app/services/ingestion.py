@@ -1,15 +1,19 @@
 """Document ingestion pipeline - text extraction, OCR, chunking."""
 
 import io
+import logging
 import math
 import uuid
+import re
 from typing import Optional
 
 import fitz  # PyMuPDF
 
 from app.core.config import get_settings
+from app.core.text_safety import sanitize_text_for_storage
 
 settings = get_settings()
+_ingestion_logger = logging.getLogger(__name__)
 
 # ============================================================
 # Malware scan stub (pluggable)
@@ -70,7 +74,7 @@ def extract_text_from_pdf(content: bytes) -> dict:
 
     for page_num in range(len(doc)):
         page = doc[page_num]
-        text = page.get_text("text").strip()
+        text = (sanitize_text_for_storage(page.get_text("text")) or "").strip()
 
         ocr_applied = False
         if len(text) < 50:
@@ -81,7 +85,7 @@ def extract_text_from_pdf(content: bytes) -> dict:
 
                 pix = page.get_pixmap(dpi=300)
                 img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-                ocr_text = pytesseract.image_to_string(img)
+                ocr_text = sanitize_text_for_storage(pytesseract.image_to_string(img)) or ""
                 if len(ocr_text.strip()) > len(text):
                     text = ocr_text.strip()
                     ocr_applied = True
@@ -99,7 +103,87 @@ def extract_text_from_pdf(content: bytes) -> dict:
     doc.close()
 
     return {
-        "full_text": "\n\n".join(full_text_parts),
+        "full_text": sanitize_text_for_storage("\n\n".join(full_text_parts)) or "",
+        "pages": pages,
+        "page_count": len(pages),
+        "ocr_applied": any_ocr,
+    }
+
+
+# ============================================================
+# Memory-efficient text extraction for large PDFs
+# ============================================================
+
+# PDFs with more pages than this threshold are processed page-by-page
+# to avoid loading all page text into memory simultaneously.
+LARGE_PDF_PAGE_THRESHOLD = 50
+
+
+def extract_text_from_pdf_streamed(content: bytes) -> dict:
+    """
+    Memory-efficient PDF text extraction that processes page by page.
+
+    For large PDFs (>LARGE_PDF_PAGE_THRESHOLD pages), this avoids holding all
+    page text in memory at once by yielding pages individually and building
+    the full text incrementally.
+
+    Returns the same structure as extract_text_from_pdf.
+    """
+    doc = fitz.open(stream=content, filetype="pdf")
+    page_count = len(doc)
+
+    if page_count <= LARGE_PDF_PAGE_THRESHOLD:
+        doc.close()
+        return extract_text_from_pdf(content)
+
+    _ingestion_logger.info(
+        "Using streamed extraction for large PDF (%d pages)", page_count,
+    )
+
+    pages = []
+    full_text_parts = []
+    any_ocr = False
+
+    for page_num in range(page_count):
+        page = doc[page_num]
+        text = (sanitize_text_for_storage(page.get_text("text")) or "").strip()
+
+        ocr_applied = False
+        if len(text) < 50:
+            try:
+                import pytesseract
+                from PIL import Image
+
+                pix = page.get_pixmap(dpi=300)
+                img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                ocr_text = sanitize_text_for_storage(pytesseract.image_to_string(img)) or ""
+                if len(ocr_text.strip()) > len(text):
+                    text = ocr_text.strip()
+                    ocr_applied = True
+                    any_ocr = True
+                # Explicitly free pixmap memory for large documents
+                del pix, img
+            except Exception:
+                pass
+
+        page_data = {
+            "page_number": page_num + 1,
+            "text": text,
+            "ocr_applied": ocr_applied,
+        }
+        pages.append(page_data)
+        full_text_parts.append(text)
+
+        # Log progress every 100 pages for large documents
+        if (page_num + 1) % 100 == 0:
+            _ingestion_logger.info(
+                "Streamed extraction progress: %d/%d pages", page_num + 1, page_count,
+            )
+
+    doc.close()
+
+    return {
+        "full_text": sanitize_text_for_storage("\n\n".join(full_text_parts)) or "",
         "pages": pages,
         "page_count": len(pages),
         "ocr_applied": any_ocr,
@@ -123,7 +207,7 @@ def chunk_document(
     chunk_index = 0
 
     for page in pages:
-        text = page["text"]
+        text = sanitize_text_for_storage(page["text"]) or ""
         page_num = page["page_number"]
 
         if not text.strip():
@@ -154,7 +238,7 @@ def chunk_document(
 
                 chunks.append({
                     "chunk_index": chunk_index,
-                    "content": text[start:end],
+                    "content": sanitize_text_for_storage(text[start:end]) or "",
                     "page_number": page_num,
                     "char_offset_start": start,
                     "char_offset_end": end,
@@ -188,57 +272,190 @@ def classify_document(text: str, llm_provider=None) -> tuple[str, float]:
     Classify document type using LLM or keyword heuristics.
     Returns (type, confidence).
     """
+    text = sanitize_text_for_storage(text) or ""
     text_lower = text[:5000].lower()
 
-    # Quick keyword-based classification first
-    keyword_scores = {
-        "MSA": 0,
-        "SOW": 0,
-        "amendment": 0,
-        "order_form": 0,
-        "NDA": 0,
+    classification_rules: dict[str, dict[str, tuple[str, ...]]] = {
+        "MSA": {
+            "strong": (
+                r"\bmaster services? agreement\b",
+                r"\bmsa\b",
+            ),
+            "weak": (
+                r"\bservices? agreement\b",
+                r"\bgoverning terms\b",
+            ),
+        },
+        "SOW": {
+            "strong": (
+                r"\bstatement of work\b",
+                r"\bscope of work\b",
+                r"\bsow\b",
+            ),
+            "weak": (
+                r"\bwork order\b",
+                r"\bdeliverables?\b",
+            ),
+        },
+        "amendment": {
+            "strong": (
+                r"\bamendment\b",
+                r"\baddendum\b",
+                r"\bmodified and restated\b",
+            ),
+            "weak": (
+                r"\bamends?\b",
+                r"\bmodification to\b",
+            ),
+        },
+        "order_form": {
+            "strong": (
+                r"\border form\b",
+                r"\bsubscription order\b",
+                r"\bpurchase order\b",
+            ),
+            "weak": (
+                r"\border details\b",
+                r"\bsku\b",
+            ),
+        },
+        "NDA": {
+            "strong": (
+                r"\bnon[\s-]?disclosure agreement\b",
+                r"\bmutual confidentiality and non[\s-]?disclosure agreement\b",
+                r"\bconfidentiality agreement\b",
+                r"\bnda\b",
+            ),
+            "weak": (
+                r"\bdisclosing party\b",
+                r"\breceiving party\b",
+                r"\bconfidential information\b",
+            ),
+        },
     }
 
-    msa_keywords = ["master service agreement", "master services agreement", "msa"]
-    sow_keywords = ["statement of work", "scope of work", "sow", "work order"]
-    amendment_keywords = ["amendment", "addendum", "modification to"]
-    order_keywords = ["order form", "purchase order", "subscription order"]
-    nda_keywords = ["non-disclosure", "nondisclosure", "confidentiality agreement", "nda"]
+    scores: dict[str, int] = {}
+    for doc_type, rule in classification_rules.items():
+        strong_hits = sum(1 for pattern in rule["strong"] if re.search(pattern, text_lower))
+        weak_hits = sum(1 for pattern in rule["weak"] if re.search(pattern, text_lower))
+        # Strong label evidence should dominate weak body-term mentions.
+        scores[doc_type] = (strong_hits * 4) + weak_hits
 
-    for kw in msa_keywords:
-        if kw in text_lower:
-            keyword_scores["MSA"] += 1
-    for kw in sow_keywords:
-        if kw in text_lower:
-            keyword_scores["SOW"] += 1
-    for kw in amendment_keywords:
-        if kw in text_lower:
-            keyword_scores["amendment"] += 1
-    for kw in order_keywords:
-        if kw in text_lower:
-            keyword_scores["order_form"] += 1
-    for kw in nda_keywords:
-        if kw in text_lower:
-            keyword_scores["NDA"] += 1
+    ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
+    top_type, top_score = ranked[0]
+    second_score = ranked[1][1] if len(ranked) > 1 else 0
 
-    max_score = max(keyword_scores.values())
-    if max_score > 0:
-        doc_type = max(keyword_scores, key=keyword_scores.get)
-        confidence = min(0.6 + (max_score * 0.15), 0.95)
-        return doc_type, confidence
+    strong_heuristic = top_score >= 6 or (top_score >= 4 and (top_score - second_score) >= 2)
+    if strong_heuristic:
+        confidence = min(0.62 + (top_score * 0.05) + max(0, top_score - second_score) * 0.02, 0.96)
+        return top_type, confidence
 
-    # If LLM is available, use it
-    if llm_provider:
+    is_mock_provider = bool(
+        llm_provider and llm_provider.__class__.__name__.lower().startswith("mock")
+    )
+    # If LLM is available and not mock, use it for ambiguous classifications.
+    if llm_provider and not is_mock_provider:
         try:
             prompt = CLASSIFICATION_PROMPT.format(text=text[:2000])
-            result = llm_provider.complete(prompt, max_tokens=20).strip().lower()
+            result = llm_provider.complete(prompt, max_tokens=50).strip().lower()
             type_map = {
                 "msa": "MSA", "sow": "SOW", "amendment": "amendment",
                 "order_form": "order_form", "order form": "order_form",
                 "nda": "NDA", "other": "other",
             }
-            return type_map.get(result, "other"), 0.7
+            llm_type = type_map.get(result, "other")
+            if llm_type == "other" and top_score > 0:
+                return "other", 0.55
+            if llm_type != "other":
+                confidence = 0.78 if top_score > 0 else 0.72
+                return llm_type, confidence
         except Exception:
             pass
 
-    return "other", 0.3
+    if top_score >= 2 and (top_score - second_score) >= 1:
+        return top_type, 0.58
+    return "other", 0.35
+
+
+# ============================================================
+# Batch processing for bulk uploads
+# ============================================================
+
+def process_batch(
+    document_ids: list[str],
+    tenant_id: str,
+    batch_size: int = 50,
+    process_fn=None,
+) -> dict:
+    """
+    Process a list of document IDs in batches with progress tracking.
+
+    Args:
+        document_ids: List of document IDs to process.
+        tenant_id: Tenant owning the documents.
+        batch_size: Number of documents per batch (default 50).
+        process_fn: Callable(document_id, tenant_id) for each document.
+                    Defaults to the ingestion worker's process_document if None.
+
+    Returns:
+        {
+            "total": int,
+            "succeeded": int,
+            "failed": int,
+            "errors": {document_id: error_message, ...},
+        }
+    """
+    if process_fn is None:
+        from app.workers.ingestion_worker import process_document
+        process_fn = process_document
+
+    total = len(document_ids)
+    succeeded = 0
+    failed = 0
+    errors: dict[str, str] = {}
+
+    num_batches = math.ceil(total / batch_size) if batch_size > 0 else 1
+    _ingestion_logger.info(
+        "Starting batch processing: %d documents in %d batches (batch_size=%d)",
+        total, num_batches, batch_size,
+    )
+
+    for batch_num in range(num_batches):
+        start_idx = batch_num * batch_size
+        end_idx = min(start_idx + batch_size, total)
+        batch = document_ids[start_idx:end_idx]
+
+        _ingestion_logger.info(
+            "Processing batch %d/%d (%d documents, overall progress: %d/%d)",
+            batch_num + 1, num_batches, len(batch), start_idx, total,
+        )
+
+        for doc_id in batch:
+            try:
+                process_fn(doc_id, tenant_id)
+                succeeded += 1
+            except Exception as exc:
+                failed += 1
+                error_msg = f"{type(exc).__name__}: {str(exc)[:500]}"
+                errors[doc_id] = error_msg
+                _ingestion_logger.error(
+                    "Batch processing failed for document %s: %s",
+                    doc_id, error_msg,
+                )
+
+        _ingestion_logger.info(
+            "Batch %d/%d complete. Running totals: succeeded=%d, failed=%d",
+            batch_num + 1, num_batches, succeeded, failed,
+        )
+
+    _ingestion_logger.info(
+        "Batch processing finished: total=%d, succeeded=%d, failed=%d",
+        total, succeeded, failed,
+    )
+
+    return {
+        "total": total,
+        "succeeded": succeeded,
+        "failed": failed,
+        "errors": errors,
+    }

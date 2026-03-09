@@ -51,6 +51,8 @@ class DocumentChunk(Base):
     __table_args__ = (
         Index("ix_chunks_tenant_document", "tenant_id", "document_id"),
         Index("ix_chunks_tenant_contract", "tenant_id", "contract_id"),
+        Index("ix_chunks_tenant_contract_page", "tenant_id", "contract_id", "page_number"),
+        Index("ix_chunks_tenant_created", "tenant_id", "created_at"),
     )
 
     document = relationship("ContractDocument", back_populates="chunks")

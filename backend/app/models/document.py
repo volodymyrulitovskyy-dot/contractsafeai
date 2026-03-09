@@ -58,6 +58,8 @@ class ContractDocument(Base):
     __table_args__ = (
         Index("ix_docs_tenant_hash", "tenant_id", "file_hash"),
         Index("ix_docs_tenant_filename", "tenant_id", "filename"),
+        Index("ix_docs_tenant_status_created", "tenant_id", "processing_status", "created_at"),
+        Index("ix_docs_tenant_contract_created", "tenant_id", "contract_id", "created_at"),
     )
 
     # Relationships

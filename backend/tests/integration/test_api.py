@@ -8,9 +8,10 @@ from app.main import app
 
 @pytest_asyncio.fixture
 async def client():
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as ac:
-        yield ac
+    async with app.router.lifespan_context(app):
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as ac:
+            yield ac
 
 
 @pytest.mark.asyncio
@@ -103,7 +104,7 @@ async def test_contracts_crud(client: AsyncClient):
 @pytest.mark.asyncio
 async def test_unauthorized_access(client: AsyncClient):
     response = await client.get("/api/v1/contracts")
-    assert response.status_code == 403  # No auth header
+    assert response.status_code == 401  # No auth header
 
 
 @pytest.mark.asyncio

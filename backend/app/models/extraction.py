@@ -50,6 +50,11 @@ class ExtractionRun(Base):
     contract = relationship("Contract", back_populates="extraction_runs")
     fields = relationship("ExtractedField", back_populates="extraction_run", lazy="selectin")
 
+    __table_args__ = (
+        Index("ix_extraction_runs_tenant_status_created", "tenant_id", "status", "created_at"),
+        Index("ix_extraction_runs_tenant_contract_created", "tenant_id", "contract_id", "created_at"),
+    )
+
 
 class ExtractedField(Base):
     __tablename__ = "extracted_fields"
@@ -99,6 +104,8 @@ class ExtractedField(Base):
 
     __table_args__ = (
         Index("ix_extracted_fields_contract_field", "contract_id", "field_name"),
+        Index("ix_extracted_fields_tenant_contract_field", "tenant_id", "contract_id", "field_name"),
+        Index("ix_extracted_fields_tenant_review", "tenant_id", "needs_review", "human_verified", "created_at"),
     )
 
     # Relationships

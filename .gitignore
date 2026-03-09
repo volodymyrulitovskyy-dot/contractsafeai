@@ -20,6 +20,9 @@ out/
 .env
 .env.local
 .env.production
+*.env.production*
+*.env.*.remote
+backend/.env.production*
 
 # IDE
 .vscode/
@@ -45,3 +48,4 @@ coverage/
 
 # Test DB
 test.db
+backend/.env.docker

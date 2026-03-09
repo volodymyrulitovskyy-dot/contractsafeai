@@ -21,7 +21,10 @@ from app.core.redis import ingestion_queue
 from app.core.security import compute_file_hash
 from app.core.storage import ensure_bucket_exists, upload_file
 from app.models.document import ContractDocument
+from app.schemas.events import DocumentUploadedEvent
 from app.services.audit import log_audit_event_sync
+from app.services.event_bus import publish_pipeline_event
+from app.services.ingestion import malware_scan, validate_file_type
 from app.workers.ingestion_worker import process_document
 
 settings = get_settings()
@@ -188,8 +191,12 @@ def _sync_google_drive(
                 raise ValueError(f"File exceeds {settings.MAX_UPLOAD_SIZE_MB}MB limit")
 
             content = _download_google_drive_file(drive, item["id"])
-            if not content.startswith(b"%PDF"):
-                raise ValueError("File is not a valid PDF")
+            safe, safe_msg = malware_scan(content, filename)
+            if not safe:
+                raise ValueError(safe_msg)
+            valid, validation_msg = validate_file_type(content, filename, item.get("mimeType") or "application/pdf")
+            if not valid:
+                raise ValueError(validation_msg)
 
             _store_and_dispatch_document(
                 db=db,
@@ -254,10 +261,12 @@ def _sync_desktop_path(
         )
         try:
             content = file_path.read_bytes()
-            if len(content) > settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024:
-                raise ValueError(f"File exceeds {settings.MAX_UPLOAD_SIZE_MB}MB limit")
-            if not content.startswith(b"%PDF"):
-                raise ValueError("File is not a valid PDF")
+            safe, safe_msg = malware_scan(content, file_path.name)
+            if not safe:
+                raise ValueError(safe_msg)
+            valid, validation_msg = validate_file_type(content, file_path.name, "application/pdf")
+            if not valid:
+                raise ValueError(validation_msg)
 
             _store_and_dispatch_document(
                 db=db,
@@ -297,10 +306,12 @@ def _store_and_dispatch_document(
     summary: dict[str, Any],
 ):
     file_hash = compute_file_hash(content)
+    safe_filename = _sanitize_filename(filename)
     existing = db.execute(
         select(ContractDocument).where(
             ContractDocument.tenant_id == tenant_id,
             ContractDocument.file_hash == file_hash,
+            ContractDocument.filename == safe_filename,
         )
     ).scalar_one_or_none()
 
@@ -308,9 +319,8 @@ def _store_and_dispatch_document(
         summary["skipped_duplicates"] += 1
         return
 
-    safe_filename = _sanitize_filename(filename)
     storage_key = f"{tenant_id}/source-sync/{file_hash}/{safe_filename}"
-    upload_file(storage_key, content, "application/pdf")
+    resolved_storage_key = upload_file(storage_key, content, "application/pdf")
 
     doc = ContractDocument(
         tenant_id=tenant_id,
@@ -319,12 +329,22 @@ def _store_and_dispatch_document(
         file_hash=file_hash,
         file_size=len(content),
         mime_type="application/pdf",
-        storage_key=storage_key,
+        storage_key=resolved_storage_key,
         processing_status="uploaded",
     )
     db.add(doc)
     db.commit()
     summary["uploaded_files"] += 1
+    publish_pipeline_event(
+        DocumentUploadedEvent(
+            tenant_id=tenant_id,
+            document_id=doc.id,
+            contract_id=contract_id,
+            filename=safe_filename,
+            file_hash=file_hash,
+            file_size=len(content),
+        )
+    )
 
     if settings.INGESTION_MODE == "queue":
         try:

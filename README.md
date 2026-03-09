@@ -37,6 +37,15 @@ This starts:
 3. Create account (password: min 12 chars, uppercase, lowercase, digit, special char)
 4. You're in!
 
+### Optional: Enable Google Login via Auth0
+1. In `.env`, set:
+   - `AUTH_MODE=hybrid` (or `auth0`)
+   - `AUTH0_DOMAIN`, `AUTH0_CLIENT_ID` (and optional `AUTH0_AUDIENCE`)
+   - `NEXT_PUBLIC_AUTH_MODE=hybrid` (or `auth0`)
+   - `NEXT_PUBLIC_AUTH0_DOMAIN`, `NEXT_PUBLIC_AUTH0_CLIENT_ID` (and optional `NEXT_PUBLIC_AUTH0_AUDIENCE`)
+2. Restart `docker compose up --build`.
+3. Google sign-in appears on `/login` and `/signup`.
+
 ### 4. Upload Contracts
 1. Go to Contracts page
 2. Drag & drop PDF files (up to 100 at once)
@@ -115,6 +124,13 @@ pytest tests/integration -v
 ## Cloud Deployment
 
 See `docs/DEPLOYMENT.md` for GitHub + Supabase + Vercel deployment steps.
+Pipeline event contracts are documented in `docs/EVENT_SCHEMAS.md`.
+
+## Security & Scalability Redesign
+
+Strict-security architecture and high-scale redesign details are documented in:
+
+- `docs/SECURITY_SCALABILITY_REDESIGN.md`
 
 ## Security Controls
 

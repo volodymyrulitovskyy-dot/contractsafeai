@@ -1,0 +1,15 @@
+
+> contractsaveai-frontend@0.1.0 dev
+> next dev --hostname 0.0.0.0
+
+  ▲ Next.js 14.2.35
+  - Local:        http://localhost:3000
+  - Network:      http://0.0.0.0:3000
+
+ ✓ Starting...
+ ✓ Ready in 1831ms
+ ○ Compiling / ...
+ ✓ Compiled / in 2.7s (502 modules)
+ GET / 200 in 2919ms
+ ✓ Compiled in 244ms (251 modules)
+ GET / 200 in 28ms

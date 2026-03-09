@@ -10,6 +10,10 @@ from app.middleware.auth import get_current_user, CurrentUser
 from app.models.review import ReviewTask
 from app.schemas.search import ReviewTaskResponse, ReviewTaskUpdate
 from app.services.audit import log_audit_event
+from app.services.contract_access import (
+    assert_contract_access_or_404,
+    get_visible_contract_ids_for_user,
+)
 
 router = APIRouter(prefix="/reviews", tags=["reviews"])
 
@@ -41,6 +45,19 @@ async def list_reviews(
 
     result = await db.execute(query)
     reviews = result.scalars().all()
+
+    contract_ids = [r.contract_id for r in reviews if r.contract_id]
+    if contract_ids:
+        visible_contract_ids = await get_visible_contract_ids_for_user(
+            db=db,
+            current_user=current_user,
+            candidate_contract_ids=contract_ids,
+        )
+        if visible_contract_ids is not None:
+            reviews = [
+                r for r in reviews
+                if not r.contract_id or r.contract_id in visible_contract_ids
+            ]
 
     return [
         ReviewTaskResponse(
@@ -78,7 +95,26 @@ async def review_counts(
     )
     counts = {row[0]: row[1] for row in result.fetchall()}
     total = sum(counts.values())
-    return {"total": total, "by_type": counts}
+    visible_contract_ids = await get_visible_contract_ids_for_user(db, current_user)
+    if visible_contract_ids is None:
+        return {"total": total, "by_type": counts}
+
+    pending_result = await db.execute(
+        select(ReviewTask).where(
+            ReviewTask.tenant_id == current_user.tenant_id,
+            ReviewTask.status == "pending",
+        )
+    )
+    pending_reviews = pending_result.scalars().all()
+    filtered = [
+        review for review in pending_reviews
+        if not review.contract_id or review.contract_id in visible_contract_ids
+    ]
+
+    by_type: dict[str, int] = {}
+    for review in filtered:
+        by_type[review.review_type] = by_type.get(review.review_type, 0) + 1
+    return {"total": sum(by_type.values()), "by_type": by_type}
 
 
 @router.patch("/{review_id}")
@@ -98,6 +134,8 @@ async def update_review(
     review = result.scalar_one_or_none()
     if not review:
         raise HTTPException(404, "Review task not found")
+    if review.contract_id:
+        await assert_contract_access_or_404(db, current_user, review.contract_id)
 
     if data.status not in ("approved", "rejected", "skipped"):
         raise HTTPException(400, "Status must be approved, rejected, or skipped")
@@ -134,6 +172,8 @@ async def bulk_approve(
         )
         review = result.scalar_one_or_none()
         if review:
+            if review.contract_id:
+                await assert_contract_access_or_404(db, current_user, review.contract_id)
             review.status = "approved"
             review.resolved_by = current_user.user_id
             review.resolved_at = datetime.now(timezone.utc)

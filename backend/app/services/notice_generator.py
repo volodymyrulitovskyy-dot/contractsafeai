@@ -6,6 +6,12 @@ from typing import Optional
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.placeholder_data import (
+    is_placeholder_contract_name,
+    is_placeholder_customer,
+    is_placeholder_expiration_date,
+    pick_first_non_placeholder,
+)
 from app.models.contract import Contract
 from app.models.obligation import Obligation
 
@@ -126,9 +132,8 @@ async def generate_notice(
         raise ValueError("Contract not found")
 
     today = custom_date or date.today()
-    sender = sender_name or contract.party_a or "Organization"
-    recipient = contract.party_b or "Counterparty"
-
+    sender = sender_name or pick_first_non_placeholder([contract.party_a, contract.party_b], is_placeholder_customer) or "Organization"
+    recipient = pick_first_non_placeholder([contract.party_b, contract.party_a], is_placeholder_customer) or "Counterparty"
     if notice_type == "termination":
         return _generate_termination(contract, sender, recipient, today)
     elif notice_type == "renewal_optout":
@@ -141,6 +146,7 @@ async def generate_notice(
 
 def _generate_termination(contract, sender: str, recipient: str, today: date) -> dict:
     """Generate termination notice."""
+    contract_title = contract.title if not is_placeholder_contract_name(contract.title) else "Untitled Contract"
     notice_days = contract.notice_period_days or 30
     termination_date = today + timedelta(days=notice_days)
 
@@ -159,7 +165,7 @@ def _generate_termination(contract, sender: str, recipient: str, today: date) ->
         date=today.strftime("%B %d, %Y"),
         recipient=recipient,
         sender=sender,
-        contract_title=contract.title,
+        contract_title=contract_title,
         contract_id=contract.id,
         party_a=contract.party_a or sender,
         party_b=contract.party_b or recipient,
@@ -171,7 +177,7 @@ def _generate_termination(contract, sender: str, recipient: str, today: date) ->
     return {
         "notice_type": "termination",
         "contract_id": contract.id,
-        "contract_title": contract.title,
+        "contract_title": contract_title,
         "recipient": recipient,
         "termination_date": termination_date.isoformat(),
         "content": content.strip(),
@@ -180,6 +186,7 @@ def _generate_termination(contract, sender: str, recipient: str, today: date) ->
 
 def _generate_renewal_optout(contract, sender: str, recipient: str, today: date) -> dict:
     """Generate renewal opt-out notice."""
+    contract_title = contract.title if not is_placeholder_contract_name(contract.title) else "Untitled Contract"
     notice_days = contract.notice_period_days or 30
     expiration = contract.expiration_date
 
@@ -196,7 +203,7 @@ def _generate_renewal_optout(contract, sender: str, recipient: str, today: date)
         date=today.strftime("%B %d, %Y"),
         recipient=recipient,
         sender=sender,
-        contract_title=contract.title,
+        contract_title=contract_title,
         contract_id=contract.id,
         effective_date=contract.effective_date.strftime("%B %d, %Y") if contract.effective_date else "N/A",
         expiration_date=expiration.strftime("%B %d, %Y") if expiration else "N/A",
@@ -207,7 +214,7 @@ def _generate_renewal_optout(contract, sender: str, recipient: str, today: date)
     return {
         "notice_type": "renewal_optout",
         "contract_id": contract.id,
-        "contract_title": contract.title,
+        "contract_title": contract_title,
         "recipient": recipient,
         "expiration_date": expiration.isoformat() if expiration else None,
         "content": content.strip(),
@@ -223,6 +230,7 @@ async def _generate_obligation_reminders(
     today: date,
 ) -> dict:
     """Generate obligation reminder notices for upcoming obligations."""
+    contract_title = contract.title if not is_placeholder_contract_name(contract.title) else "Untitled Contract"
     result = await db.execute(
         select(Obligation).where(
             Obligation.contract_id == contract.id,
@@ -246,7 +254,7 @@ async def _generate_obligation_reminders(
             sender=sender,
             obligation_title=ob.title,
             contract_id=contract.id,
-            contract_title=contract.title,
+            contract_title=contract_title,
             obligation_description=ob.description or "N/A",
             due_date=ob.due_date.strftime("%B %d, %Y"),
             obligation_type=ob.obligation_type or "General",
@@ -263,7 +271,7 @@ async def _generate_obligation_reminders(
     return {
         "notice_type": "obligation_reminder",
         "contract_id": contract.id,
-        "contract_title": contract.title,
+        "contract_title": contract_title,
         "recipient": recipient,
         "notices": notices,
         "total_upcoming": len(notices),
@@ -274,6 +282,7 @@ async def get_pending_notices(
     db: AsyncSession,
     tenant_id: str,
     days_ahead: int = 60,
+    visible_contract_ids: Optional[set[str] | list[str]] = None,
 ) -> list[dict]:
     """Get contracts that need notices generated soon.
 
@@ -285,26 +294,37 @@ async def get_pending_notices(
     today = date.today()
     deadline = today + timedelta(days=days_ahead)
 
-    result = await db.execute(
-        select(Contract).where(
-            Contract.tenant_id == tenant_id,
-            Contract.status == "active",
-            Contract.expiration_date != None,
-            Contract.expiration_date <= deadline,
-        )
+    query = select(Contract).where(
+        Contract.tenant_id == tenant_id,
+        Contract.status == "active",
+        Contract.expiration_date != None,
+        Contract.expiration_date <= deadline,
     )
+    if visible_contract_ids is not None:
+        visible_ids = [cid for cid in visible_contract_ids if cid]
+        if not visible_ids:
+            return []
+        query = query.where(Contract.id.in_(visible_ids))
+
+    result = await db.execute(query)
     contracts = result.scalars().all()
 
     pending = []
     for c in contracts:
+        if is_placeholder_contract_name(c.title):
+            # Skip synthetic placeholder contracts from notice generation lists.
+            continue
+        if is_placeholder_expiration_date(c.expiration_date):
+            continue
         notice_deadline = c.expiration_date - timedelta(days=c.notice_period_days or 30)
         days_until_deadline = (notice_deadline - today).days
+        counterparty = pick_first_non_placeholder([c.party_b, c.party_a], is_placeholder_customer)
 
         if days_until_deadline <= days_ahead:
             pending.append({
                 "contract_id": c.id,
                 "contract_title": c.title,
-                "party_b": c.party_b,
+                "party_b": counterparty,
                 "expiration_date": c.expiration_date.isoformat(),
                 "notice_deadline": notice_deadline.isoformat(),
                 "days_remaining": days_until_deadline,

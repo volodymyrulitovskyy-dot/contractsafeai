@@ -8,8 +8,23 @@ const AUTH0_CONNECTION = (process.env.NEXT_PUBLIC_AUTH0_CONNECTION || "google-oa
 
 let auth0ClientPromise: Promise<Auth0Client> | null = null;
 
-export function isAuth0Enabled(): boolean {
+export function isAuth0ModeEnabled(): boolean {
   return AUTH_MODE === "auth0" || AUTH_MODE === "hybrid";
+}
+
+export function isAuth0Configured(): boolean {
+  return Boolean(AUTH0_DOMAIN && AUTH0_CLIENT_ID);
+}
+
+export function isAuth0Enabled(): boolean {
+  return isAuth0ModeEnabled() && isAuth0Configured();
+}
+
+export function getAuth0ConfigurationWarning(): string | null {
+  if (isAuth0ModeEnabled() && !isAuth0Configured()) {
+    return "Auth0 is enabled by mode, but domain/client ID are missing in frontend environment variables.";
+  }
+  return null;
 }
 
 function getRedirectUri(): string {

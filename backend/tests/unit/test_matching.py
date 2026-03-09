@@ -39,8 +39,12 @@ class TestTitleGeneration:
 
     def test_filename_fallback(self):
         title = _generate_title("my_contract_draft.pdf", "", "", "other")
-        assert "My Contract Draft" in title
+        assert title == "My Contract"
 
     def test_type_only(self):
         title = _generate_title("file.pdf", "", "", "SOW")
-        assert "SOW" in title
+        assert title == "Untitled SOW"
+
+    def test_page_filename_not_used_as_title(self):
+        title = _generate_title("page_1_of_7.pdf", "Acme Corp", "Beta LLC", "NDA")
+        assert title == "Acme Corp - Beta LLC NDA"

@@ -48,4 +48,5 @@ class ReviewTask(Base):
     __table_args__ = (
         Index("ix_review_tenant_status", "tenant_id", "status"),
         Index("ix_review_tenant_type", "tenant_id", "review_type"),
+        Index("ix_review_tenant_status_priority_created", "tenant_id", "status", "priority", "created_at"),
     )

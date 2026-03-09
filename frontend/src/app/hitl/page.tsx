@@ -3,21 +3,42 @@
 import { useState, useEffect } from "react";
 import Link from "next/link";
 import AppShell from "@/components/layout/AppShell";
+import { recoverFromAuthFailure } from "@/lib/auth-session";
+import { sanitizeDisplayContractName, sanitizeDisplayCustomer } from "@/lib/utils";
 import toast from "react-hot-toast";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
+function buildAuthHeaders(extra?: HeadersInit): Record<string, string> {
+  const headers: Record<string, string> = {
+    ...(extra as Record<string, string>),
+  };
+  if (typeof window !== "undefined") {
+    const token = localStorage.getItem("token");
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+  }
+  return headers;
+}
+
 async function fetchApi(path: string, options?: RequestInit) {
-  const token = localStorage.getItem("token");
   const res = await fetch(`${API_BASE}${path}`, {
     ...options,
     headers: {
-      Authorization: `Bearer ${token}`,
       "Content-Type": "application/json",
-      ...options?.headers,
+      ...buildAuthHeaders(options?.headers),
     },
+    credentials: "include",
   });
-  if (!res.ok) throw new Error("Failed to fetch");
+  if (!res.ok) {
+    const error = await res.json().catch(() => ({ detail: "Failed to fetch" }));
+    const detail = error.detail || "Failed to fetch";
+    if (recoverFromAuthFailure(res.status, detail)) {
+      throw new Error("Session expired. Please sign in again.");
+    }
+    throw new Error(detail);
+  }
   return res.json();
 }
 
@@ -26,6 +47,7 @@ export default function HITLPage() {
   const [loading, setLoading] = useState(true);
   const [selectedFields, setSelectedFields] = useState<Set<string>>(new Set());
   const [approving, setApproving] = useState(false);
+  const [reevaluatingContracts, setReevaluatingContracts] = useState<Set<string>>(new Set());
 
   useEffect(() => {
     loadQueue();
@@ -78,24 +100,50 @@ export default function HITLPage() {
   };
 
   const rerunExtraction = async (contractId: string) => {
+    if (!contractId || reevaluatingContracts.has(contractId)) return;
+    setReevaluatingContracts((prev) => new Set(prev).add(contractId));
     try {
-      await fetchApi(`/api/v1/contracts/${contractId}/re-extract`, {
+      const result = await fetchApi(`/api/v1/contracts/${contractId}/re-extract`, {
         method: "POST",
       });
-      toast.success("Re-extraction queued");
+      const skipped = Number(result?.documents_skipped_active || 0);
+      toast.success(
+        skipped > 0
+          ? `Queued ${result?.documents_queued || 0} doc(s), skipped ${skipped} active`
+          : `Queued ${result?.documents_queued || 0} document(s) for AI re-evaluation`
+      );
       loadQueue();
     } catch {
       toast.error("Re-extraction failed");
+    } finally {
+      setReevaluatingContracts((prev) => {
+        const next = new Set(prev);
+        next.delete(contractId);
+        return next;
+      });
     }
+  };
+
+  const renderFieldValue = (field: any) => {
+    if (field.field_name === "customer_name") {
+      return sanitizeDisplayCustomer(field.field_value) || "-";
+    }
+    if (field.field_name === "contract_name") {
+      return sanitizeDisplayContractName(field.field_value) || "Untitled Contract";
+    }
+    return field.field_value || "-";
   };
 
   return (
     <AppShell>
       <div className="space-y-6">
         <div className="flex items-center justify-between">
-          <h1 className="text-2xl font-bold text-gray-900">
-            HITL Control Center
-          </h1>
+          <div>
+            <h1 className="text-2xl font-bold text-gray-900">Human Review Center</h1>
+            <p className="mt-1 text-sm text-gray-500">
+              Review low-confidence extracted fields and failed extractions.
+            </p>
+          </div>
           {selectedFields.size > 0 && (
             <button
               onClick={bulkApprove}
@@ -184,7 +232,7 @@ export default function HITLPage() {
                           )}
                         </div>
                         <p className="text-sm text-gray-600 mt-0.5">
-                          {field.field_value}
+                          {renderFieldValue(field)}
                         </p>
                         {field.source_snippet && (
                           <p className="text-xs text-gray-400 mt-1 italic truncate">
@@ -198,6 +246,14 @@ export default function HITLPage() {
                         >
                           View Contract
                         </Link>
+                        <button
+                          type="button"
+                          onClick={() => rerunExtraction(field.contract_id)}
+                          disabled={reevaluatingContracts.has(field.contract_id)}
+                          className="ml-3 mt-1 inline-flex rounded-md border border-primary-200 bg-primary-50 px-2 py-1 text-xs font-medium text-primary-700 hover:bg-primary-100 disabled:opacity-60"
+                        >
+                          {reevaluatingContracts.has(field.contract_id) ? "Re-evaluating..." : "Re-evaluate with AI"}
+                        </button>
                       </div>
                     </div>
                   ))}
@@ -234,9 +290,10 @@ export default function HITLPage() {
                       </div>
                       <button
                         onClick={() => rerunExtraction(run.contract_id)}
+                        disabled={reevaluatingContracts.has(run.contract_id)}
                         className="px-3 py-1.5 text-sm bg-red-600 text-white rounded-lg hover:bg-red-700"
                       >
-                        Re-run
+                        {reevaluatingContracts.has(run.contract_id) ? "Re-evaluating..." : "Re-evaluate with AI"}
                       </button>
                     </div>
                   ))}

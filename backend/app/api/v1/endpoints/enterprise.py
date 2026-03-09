@@ -1,12 +1,22 @@
 """Enterprise feature endpoints - graph, playbook, diff, calendar, dashboards, anomaly, export."""
 
 from datetime import date
+from collections import defaultdict
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from sqlalchemy import select
+from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
+from pydantic import BaseModel, Field
 
+from app.core.config import get_settings
 from app.core.database import get_db
+from app.core.placeholder_data import (
+    is_placeholder_contract_name,
+    is_placeholder_customer,
+    is_placeholder_payment_terms,
+    is_placeholder_total_value,
+    pick_first_non_placeholder,
+)
 from app.middleware.auth import get_current_user, require_role, CurrentUser
 from app.models.clause import ClausePlaybook, ClauseLibrary, LegalHold
 from app.models.contract import Contract
@@ -14,12 +24,47 @@ from app.models.document import ContractDocument
 from app.services.graph import get_contract_graph
 from app.services.playbook import check_contract_compliance, compute_deviation_score
 from app.services.diff_engine import compute_document_diff, generate_change_summary
-from app.services.calendar import get_obligation_calendar, check_and_escalate, export_obligations_csv
+from app.services.calendar import (
+    get_obligation_calendar,
+    check_and_escalate,
+    export_obligations_csv,
+    ensure_obligation_tracker_table_async,
+)
 from app.services.dashboard import get_renewal_dashboard, get_spend_dashboard, get_revenue_dashboard
 from app.services.anomaly import detect_anomalies, run_integrity_checks
 from app.services.audit import log_audit_event
+from app.services.contract_access import (
+    assert_contract_access_or_404,
+    assert_contract_edit_access_or_403,
+    get_visible_contract_ids_for_user,
+)
 
 router = APIRouter(tags=["enterprise"])
+settings = get_settings()
+
+CALENDAR_STATUS_VALUES = {"active", "pending", "completed", "overdue", "escalated", "paused"}
+ACTIVE_DOCUMENT_PROCESSING_STATUSES = {
+    "processing",
+    "extracting_text",
+    "classifying",
+    "matching",
+    "indexing",
+    "extracting_fields",
+}
+
+
+class CalendarObligationUpdateRequest(BaseModel):
+    title: Optional[str] = Field(default=None, max_length=500)
+    description: Optional[str] = Field(default=None, max_length=4000)
+    obligated_party: Optional[str] = Field(default=None, max_length=500)
+    obligation_type: Optional[str] = Field(default=None, max_length=50)
+    due_date: Optional[date] = None
+    recurring: Optional[bool] = None
+    frequency: Optional[str] = Field(default=None, max_length=30)
+    status: Optional[str] = Field(default=None, max_length=20)
+    responsible_user_id: Optional[str] = Field(default=None, max_length=36)
+    reminder_date: Optional[date] = None
+    notes: Optional[str] = Field(default=None, max_length=4000)
 
 
 # ─── Contract Graph ──────────────────────────────────────────
@@ -31,6 +76,7 @@ async def contract_graph(
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """Get contract relationship graph."""
+    await assert_contract_access_or_404(db, current_user, contract_id)
     return await get_contract_graph(db, current_user.tenant_id, contract_id)
 
 
@@ -113,6 +159,7 @@ async def check_compliance(
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """Check contract clause compliance against playbook."""
+    await assert_contract_access_or_404(db, current_user, contract_id)
     return await check_contract_compliance(db, current_user.tenant_id, contract_id)
 
 
@@ -127,6 +174,7 @@ async def document_diff(
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """Compare two document versions within a contract."""
+    await assert_contract_access_or_404(db, current_user, contract_id)
     doc_a = await _get_document(db, current_user.tenant_id, doc_id_a)
     doc_b = await _get_document(db, current_user.tenant_id, doc_id_b)
 
@@ -151,7 +199,156 @@ async def obligation_calendar(
     """Get obligation calendar events."""
     sd = date.fromisoformat(start_date) if start_date else None
     ed = date.fromisoformat(end_date) if end_date else None
-    return await get_obligation_calendar(db, current_user.tenant_id, sd, ed, status)
+    visible_contract_ids = await get_visible_contract_ids_for_user(db, current_user)
+    return await get_obligation_calendar(
+        db,
+        current_user.tenant_id,
+        sd,
+        ed,
+        status,
+        visible_contract_ids=visible_contract_ids,
+    )
+
+
+@router.patch("/calendar/obligations/{obligation_id}")
+async def update_calendar_obligation(
+    obligation_id: str,
+    payload: CalendarObligationUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """Update editable obligation calendar fields (owner, dates, notes, status)."""
+    from datetime import datetime, timezone
+    from app.models.notification import ObligationTracker
+    from app.models.obligation import Obligation
+    from app.models.user import User
+
+    await ensure_obligation_tracker_table_async(db)
+
+    obligation_result = await db.execute(
+        select(Obligation).where(
+            Obligation.id == obligation_id,
+            Obligation.tenant_id == current_user.tenant_id,
+        )
+    )
+    obligation = obligation_result.scalar_one_or_none()
+    if not obligation:
+        raise HTTPException(status_code=404, detail="Obligation not found")
+
+    await assert_contract_edit_access_or_403(db, current_user, obligation.contract_id)
+
+    updates = payload.model_dump(exclude_unset=True)
+
+    if "status" in updates:
+        status_value = (updates.get("status") or "").strip().lower()
+        if not status_value or status_value not in CALENDAR_STATUS_VALUES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid status. Allowed: {', '.join(sorted(CALENDAR_STATUS_VALUES))}",
+            )
+        updates["status"] = status_value
+
+    responsible_user_id: str | None = None
+    if "responsible_user_id" in updates:
+        requested_id = (updates.get("responsible_user_id") or "").strip()
+        responsible_user_id = requested_id or None
+        if responsible_user_id:
+            user_result = await db.execute(
+                select(User).where(
+                    User.id == responsible_user_id,
+                    User.tenant_id == current_user.tenant_id,
+                    User.is_active == True,
+                )
+            )
+            if not user_result.scalar_one_or_none():
+                raise HTTPException(status_code=400, detail="Responsible user not found or inactive")
+
+    if "title" in updates:
+        title_value = (updates.get("title") or "").strip()
+        if not title_value:
+            raise HTTPException(status_code=400, detail="Title cannot be empty")
+        obligation.title = title_value
+    if "description" in updates:
+        obligation.description = (updates.get("description") or "").strip() or None
+    if "obligated_party" in updates:
+        obligation.obligated_party = (updates.get("obligated_party") or "").strip() or None
+    if "obligation_type" in updates:
+        obligation.obligation_type = (updates.get("obligation_type") or "").strip() or None
+    if "due_date" in updates:
+        obligation.due_date = updates.get("due_date")
+    if "recurring" in updates:
+        obligation.recurring = bool(updates.get("recurring"))
+    if "frequency" in updates:
+        obligation.frequency = (updates.get("frequency") or "").strip() or None
+    if "status" in updates:
+        obligation.status = updates["status"]
+
+    tracker_result = await db.execute(
+        select(ObligationTracker).where(
+            ObligationTracker.tenant_id == current_user.tenant_id,
+            ObligationTracker.obligation_id == obligation.id,
+        ).order_by(ObligationTracker.created_at.desc()).limit(1)
+    )
+    tracker = tracker_result.scalar_one_or_none()
+
+    tracker_field_requested = any(
+        key in updates for key in ("responsible_user_id", "due_date", "status", "reminder_date", "notes")
+    )
+    if tracker_field_requested and not tracker:
+        import uuid
+
+        tracker = ObligationTracker(
+            id=str(uuid.uuid4()),
+            tenant_id=current_user.tenant_id,
+            contract_id=obligation.contract_id,
+            obligation_id=obligation.id,
+            status="pending",
+            due_date=obligation.due_date,
+        )
+        db.add(tracker)
+
+    if tracker:
+        if "responsible_user_id" in updates:
+            tracker.assigned_to = responsible_user_id
+        if "due_date" in updates:
+            tracker.due_date = updates.get("due_date")
+        if "status" in updates:
+            mapped_status = updates["status"]
+            if mapped_status == "active":
+                mapped_status = "pending"
+            tracker.status = mapped_status
+            if mapped_status == "completed":
+                tracker.completed_at = datetime.now(timezone.utc)
+            elif "status" in updates and tracker.completed_at is not None:
+                tracker.completed_at = None
+        if "reminder_date" in updates:
+            tracker.reminder_date = updates.get("reminder_date")
+        if "notes" in updates:
+            tracker.notes = (updates.get("notes") or "").strip() or None
+
+    await log_audit_event(
+        db,
+        current_user.tenant_id,
+        current_user.user_id,
+        "obligation_calendar_updated",
+        "obligation",
+        obligation.id,
+        {
+            "contract_id": obligation.contract_id,
+            "fields": sorted(list(updates.keys())),
+        },
+    )
+
+    refreshed = await get_obligation_calendar(
+        db,
+        current_user.tenant_id,
+        visible_contract_ids=[obligation.contract_id],
+    )
+    for event in refreshed:
+        if event.get("id") == obligation.id:
+            return event
+
+    raise HTTPException(status_code=500, detail="Obligation updated but refresh failed")
 
 
 @router.post("/calendar/escalate")
@@ -169,7 +366,12 @@ async def export_obligations(
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """Export obligations as CSV."""
-    csv_content = await export_obligations_csv(db, current_user.tenant_id)
+    visible_contract_ids = await get_visible_contract_ids_for_user(db, current_user)
+    csv_content = await export_obligations_csv(
+        db,
+        current_user.tenant_id,
+        visible_contract_ids=visible_contract_ids,
+    )
     return Response(
         content=csv_content,
         media_type="text/csv",
@@ -184,7 +386,12 @@ async def renewals_dashboard(
     db: AsyncSession = Depends(get_db),
     current_user: CurrentUser = Depends(get_current_user),
 ):
-    return await get_renewal_dashboard(db, current_user.tenant_id)
+    visible_contract_ids = await get_visible_contract_ids_for_user(db, current_user)
+    return await get_renewal_dashboard(
+        db,
+        current_user.tenant_id,
+        visible_contract_ids=visible_contract_ids,
+    )
 
 
 @router.get("/dashboard/spend")
@@ -192,7 +399,12 @@ async def spend_dashboard(
     db: AsyncSession = Depends(get_db),
     current_user: CurrentUser = Depends(get_current_user),
 ):
-    return await get_spend_dashboard(db, current_user.tenant_id)
+    visible_contract_ids = await get_visible_contract_ids_for_user(db, current_user)
+    return await get_spend_dashboard(
+        db,
+        current_user.tenant_id,
+        visible_contract_ids=visible_contract_ids,
+    )
 
 
 @router.get("/dashboard/revenue")
@@ -200,7 +412,12 @@ async def revenue_dashboard(
     db: AsyncSession = Depends(get_db),
     current_user: CurrentUser = Depends(get_current_user),
 ):
-    return await get_revenue_dashboard(db, current_user.tenant_id)
+    visible_contract_ids = await get_visible_contract_ids_for_user(db, current_user)
+    return await get_revenue_dashboard(
+        db,
+        current_user.tenant_id,
+        visible_contract_ids=visible_contract_ids,
+    )
 
 
 # ─── Anomaly Detection ───────────────────────────────────────
@@ -211,6 +428,7 @@ async def contract_anomalies(
     db: AsyncSession = Depends(get_db),
     current_user: CurrentUser = Depends(get_current_user),
 ):
+    await assert_contract_access_or_404(db, current_user, contract_id)
     return await detect_anomalies(db, current_user.tenant_id, contract_id)
 
 
@@ -220,6 +438,7 @@ async def contract_integrity(
     db: AsyncSession = Depends(get_db),
     current_user: CurrentUser = Depends(get_current_user),
 ):
+    await assert_contract_access_or_404(db, current_user, contract_id)
     return await run_integrity_checks(db, current_user.tenant_id, contract_id)
 
 
@@ -233,6 +452,7 @@ async def search_clauses(
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """Search clause library by type or text."""
+    visible_contract_ids = await get_visible_contract_ids_for_user(db, current_user)
     q = select(ClauseLibrary).where(ClauseLibrary.tenant_id == current_user.tenant_id)
     if clause_type:
         q = q.where(ClauseLibrary.clause_type == clause_type)
@@ -245,6 +465,8 @@ async def search_clauses(
     query_lower = query.lower()
     matches = []
     for c in clauses:
+        if visible_contract_ids is not None and c.contract_id and c.contract_id not in visible_contract_ids:
+            continue
         if query_lower in c.clause_text.lower() or query_lower in (c.summary or "").lower():
             matches.append({
                 "id": c.id,
@@ -269,6 +491,7 @@ async def place_legal_hold(
     current_user: CurrentUser = Depends(require_role("owner", "admin")),
 ):
     """Place a legal hold on a contract (prevents edits/deletion)."""
+    await assert_contract_access_or_404(db, current_user, contract_id)
     hold = LegalHold(
         tenant_id=current_user.tenant_id,
         contract_id=contract_id,
@@ -293,6 +516,7 @@ async def release_legal_hold(
     current_user: CurrentUser = Depends(require_role("owner")),
 ):
     """Release a legal hold (owner only)."""
+    await assert_contract_access_or_404(db, current_user, contract_id)
     from datetime import datetime, timezone
     result = await db.execute(
         select(LegalHold).where(
@@ -326,6 +550,7 @@ async def export_contract_package(
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """Export complete contract package (metadata + fields + audit)."""
+    await assert_contract_access_or_404(db, current_user, contract_id)
     from app.models.extraction import ExtractedField
     from app.models.audit import AuditLog
 
@@ -356,19 +581,43 @@ async def export_contract_package(
         "contract_exported", "contract", contract_id,
     )
 
+    contract_title = contract.title if not is_placeholder_contract_name(contract.title) else "Untitled Contract"
+    party_b = pick_first_non_placeholder([contract.party_b, contract.party_a], is_placeholder_customer)
+    party_a = pick_first_non_placeholder([contract.party_a, contract.party_b], is_placeholder_customer)
+    total_value = (
+        None
+        if (is_placeholder_total_value(contract.total_value) and is_placeholder_payment_terms(contract.payment_terms))
+        else contract.total_value
+    )
+    exported_fields = []
+    for f in fields_result.scalars().all():
+        field_value = (f.human_value or f.field_value or "").strip()
+        if (
+            f.field_name == "customer_name"
+            and is_placeholder_customer(field_value)
+            and not f.human_verified
+        ):
+            continue
+        if (
+            f.field_name == "contract_name"
+            and is_placeholder_contract_name(field_value)
+            and not f.human_verified
+        ):
+            continue
+        exported_fields.append(
+            {"name": f.field_name, "value": f.human_value or f.field_value, "confidence": f.confidence}
+        )
+
     return {
         "contract": {
-            "id": contract.id, "title": contract.title,
+            "id": contract.id, "title": contract_title,
             "status": contract.status, "type": contract.contract_type,
-            "party_a": contract.party_a, "party_b": contract.party_b,
+            "party_a": party_a, "party_b": party_b,
             "effective_date": str(contract.effective_date) if contract.effective_date else None,
             "expiration_date": str(contract.expiration_date) if contract.expiration_date else None,
-            "total_value": contract.total_value,
+            "total_value": total_value,
         },
-        "extracted_fields": [
-            {"name": f.field_name, "value": f.human_value or f.field_value, "confidence": f.confidence}
-            for f in fields_result.scalars().all()
-        ],
+        "extracted_fields": exported_fields,
         "audit_trail": [
             {"action": a.action, "user_id": a.user_id, "timestamp": a.timestamp.isoformat(), "details": a.details}
             for a in audit_result.scalars().all()
@@ -387,23 +636,42 @@ async def extraction_metrics(
     """Get extraction accuracy and review metrics."""
     from app.models.extraction import ExtractionRun
     from app.models.review import ReviewTask
-    from sqlalchemy import func
+    from sqlalchemy import func, or_
+
+    visible_contract_ids = await get_visible_contract_ids_for_user(db, current_user)
+    run_filters = [ExtractionRun.tenant_id == current_user.tenant_id]
+    review_filters = [
+        ReviewTask.tenant_id == current_user.tenant_id,
+        ReviewTask.status == "pending",
+    ]
+    if visible_contract_ids is not None:
+        if not visible_contract_ids:
+            return {
+                "total_extractions": 0,
+                "avg_confidence": 0,
+                "pending_reviews": 0,
+            }
+        allowed = list(visible_contract_ids)
+        run_filters.append(ExtractionRun.contract_id.in_(allowed))
+        review_filters.append(
+            or_(
+                ReviewTask.contract_id.is_(None),
+                ReviewTask.contract_id.in_(allowed),
+            )
+        )
 
     runs = await db.execute(
         select(
             func.count(ExtractionRun.id),
             func.avg(ExtractionRun.confidence_score),
-        ).where(ExtractionRun.tenant_id == current_user.tenant_id)
+        ).where(*run_filters)
     )
     run_stats = runs.one()
 
     reviews = await db.execute(
         select(
             func.count(ReviewTask.id),
-        ).where(
-            ReviewTask.tenant_id == current_user.tenant_id,
-            ReviewTask.status == "pending",
-        )
+        ).where(*review_filters)
     )
     pending_reviews = reviews.scalar()
 
@@ -498,10 +766,10 @@ async def _get_document(db: AsyncSession, tenant_id: str, doc_id: str):
 async def rerun_extraction(
     contract_id: str,
     db: AsyncSession = Depends(get_db),
-    current_user: CurrentUser = Depends(require_role("owner", "admin")),
+    current_user: CurrentUser = Depends(require_role("owner", "admin", "editor")),
 ):
     """Re-run AI extraction for a contract (clears previous results)."""
-    from app.models.extraction import ExtractionRun, ExtractedField
+    await assert_contract_edit_access_or_403(db, current_user, contract_id)
 
     # Verify contract
     result = await db.execute(
@@ -519,34 +787,215 @@ async def rerun_extraction(
         select(ContractDocument).where(
             ContractDocument.contract_id == contract_id,
             ContractDocument.tenant_id == current_user.tenant_id,
-            ContractDocument.processing_status == "completed",
         )
     )
     documents = doc_result.scalars().all()
     if not documents:
-        raise HTTPException(400, "No processed documents found")
+        raise HTTPException(400, "No documents found for this contract")
 
-    # Queue re-extraction via Redis
-    from app.core.redis import ingestion_queue
+    ingestion_mode = settings.INGESTION_MODE.strip().lower()
+    if ingestion_mode not in {"queue", "inline"}:
+        raise HTTPException(500, "Invalid INGESTION_MODE; expected 'queue' or 'inline'")
+
+    # Queue re-extraction for documents that are not currently active.
+    queue_errors: list[str] = []
     jobs = []
+    jobs = []
+    skipped_active = 0
     for doc in documents:
+        status = (doc.processing_status or "").strip().lower()
+        if status in ACTIVE_DOCUMENT_PROCESSING_STATUSES:
+            skipped_active += 1
+            continue
         doc.processing_status = "queued"
-        job = ingestion_queue.enqueue(
-            "app.workers.ingestion_worker.process_document",
-            doc.id, contract_id, current_user.tenant_id,
-        )
-        jobs.append({"document_id": doc.id, "job_id": job.id})
+        doc.processing_error = None
+        if ingestion_mode == "queue":
+            from app.core.redis import ingestion_queue
+
+            try:
+                job = ingestion_queue.enqueue(
+                    "app.workers.ingestion_worker.process_document",
+                    doc.id, current_user.tenant_id,
+                    job_timeout=600,
+                )
+                jobs.append({"document_id": doc.id, "job_id": job.id})
+            except Exception as exc:
+                queue_errors.append(f"{doc.id}: {exc}")
+        else:
+            jobs.append({"document_id": doc.id, "job_id": None})
+
+    if queue_errors:
+        raise HTTPException(503, f"Ingestion queue unavailable: {'; '.join(queue_errors[:3])}")
+
+    if len(jobs) == 0:
+        raise HTTPException(409, "All contract documents are currently processing. Try again shortly.")
 
     await log_audit_event(
         db, current_user.tenant_id, current_user.user_id,
         "extraction_rerun", "contract", contract_id,
-        {"documents": len(documents)},
+        {
+            "documents_total": len(documents),
+            "documents_queued": len(jobs),
+            "documents_skipped_active": skipped_active,
+        },
     )
 
     return {
         "status": "queued",
+        "mode": ingestion_mode,
         "contract_id": contract_id,
-        "documents_queued": len(documents),
+        "documents_queued": len(jobs),
+        "documents_skipped_active": skipped_active,
+        "jobs": jobs,
+    }
+
+
+@router.post("/contracts/re-extract-all")
+async def rerun_extraction_all_contracts(
+    include_pending_only: bool = Query(False),
+    limit: int = Query(5000, ge=1, le=20000),
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_role("owner", "admin", "editor")),
+):
+    """Re-run AI extraction for all visible contracts in this tenant."""
+    visible_contract_ids = await get_visible_contract_ids_for_user(db, current_user)
+    if visible_contract_ids is not None and not visible_contract_ids:
+        return {
+            "status": "noop",
+            "mode": settings.INGESTION_MODE.strip().lower(),
+            "contracts_total": 0,
+            "contracts_queued": 0,
+            "contracts_without_documents": 0,
+            "contracts_all_active": 0,
+            "documents_total": 0,
+            "documents_queued": 0,
+            "documents_skipped_active": 0,
+            "jobs": [],
+        }
+
+    contract_query = select(Contract.id).where(Contract.tenant_id == current_user.tenant_id)
+    if include_pending_only:
+        contract_query = contract_query.where(
+            func.lower(Contract.status).like("%pending%")
+        )
+    if visible_contract_ids is not None:
+        contract_query = contract_query.where(Contract.id.in_(list(visible_contract_ids)))
+    contract_query = contract_query.order_by(Contract.created_at.desc()).limit(limit)
+
+    contract_result = await db.execute(contract_query)
+    contract_ids = [row[0] for row in contract_result.all()]
+
+    if not contract_ids:
+        return {
+            "status": "noop",
+            "mode": settings.INGESTION_MODE.strip().lower(),
+            "contracts_total": 0,
+            "contracts_queued": 0,
+            "contracts_without_documents": 0,
+            "contracts_all_active": 0,
+            "documents_total": 0,
+            "documents_queued": 0,
+            "documents_skipped_active": 0,
+            "jobs": [],
+        }
+
+    doc_result = await db.execute(
+        select(ContractDocument).where(
+            ContractDocument.tenant_id == current_user.tenant_id,
+            ContractDocument.contract_id.in_(contract_ids),
+        )
+    )
+    docs = doc_result.scalars().all()
+    docs_by_contract: dict[str, list[ContractDocument]] = defaultdict(list)
+    for doc in docs:
+        if doc.contract_id:
+            docs_by_contract[doc.contract_id].append(doc)
+
+    ingestion_mode = settings.INGESTION_MODE.strip().lower()
+    if ingestion_mode not in {"queue", "inline"}:
+        raise HTTPException(500, "Invalid INGESTION_MODE; expected 'queue' or 'inline'")
+
+    jobs: list[dict] = []
+    queue_errors: list[str] = []
+    contracts_queued = 0
+    contracts_without_documents = 0
+    contracts_all_active = 0
+    documents_total = 0
+    documents_queued = 0
+    documents_skipped_active = 0
+
+    for contract_id in contract_ids:
+        contract_docs = docs_by_contract.get(contract_id, [])
+        if not contract_docs:
+            contracts_without_documents += 1
+            continue
+
+        documents_total += len(contract_docs)
+        queued_for_contract = 0
+        for doc in contract_docs:
+            status = (doc.processing_status or "").strip().lower()
+            if status in ACTIVE_DOCUMENT_PROCESSING_STATUSES:
+                documents_skipped_active += 1
+                continue
+
+            doc.processing_status = "queued"
+            doc.processing_error = None
+            queued_for_contract += 1
+            documents_queued += 1
+
+            if ingestion_mode == "queue":
+                from app.core.redis import ingestion_queue
+
+                try:
+                    job = ingestion_queue.enqueue(
+                        "app.workers.ingestion_worker.process_document",
+                        doc.id, current_user.tenant_id,
+                        job_timeout=600,
+                    )
+                    jobs.append({"contract_id": contract_id, "document_id": doc.id, "job_id": job.id})
+                except Exception as exc:
+                    queue_errors.append(f"{doc.id}: {exc}")
+            else:
+                jobs.append({"contract_id": contract_id, "document_id": doc.id, "job_id": None})
+
+        if queued_for_contract > 0:
+            contracts_queued += 1
+        else:
+            contracts_all_active += 1
+
+    if queue_errors:
+        raise HTTPException(503, f"Ingestion queue unavailable: {'; '.join(queue_errors[:3])}")
+
+    await log_audit_event(
+        db,
+        current_user.tenant_id,
+        current_user.user_id,
+        "extraction_rerun_all",
+        "contract",
+        "all",
+        {
+            "include_pending_only": include_pending_only,
+            "contracts_total": len(contract_ids),
+            "contracts_queued": contracts_queued,
+            "contracts_without_documents": contracts_without_documents,
+            "contracts_all_active": contracts_all_active,
+            "documents_total": documents_total,
+            "documents_queued": documents_queued,
+            "documents_skipped_active": documents_skipped_active,
+            "mode": ingestion_mode,
+        },
+    )
+
+    return {
+        "status": "queued" if documents_queued > 0 else "noop",
+        "mode": ingestion_mode,
+        "contracts_total": len(contract_ids),
+        "contracts_queued": contracts_queued,
+        "contracts_without_documents": contracts_without_documents,
+        "contracts_all_active": contracts_all_active,
+        "documents_total": documents_total,
+        "documents_queued": documents_queued,
+        "documents_skipped_active": documents_skipped_active,
         "jobs": jobs,
     }
 
@@ -593,6 +1042,14 @@ async def hitl_review_queue(
 ):
     """Get HITL review queue with pending items."""
     from app.models.extraction import ExtractedField, ExtractionRun
+    visible_contract_ids = await get_visible_contract_ids_for_user(db, current_user)
+    if visible_contract_ids is not None and not visible_contract_ids:
+        return {
+            "pending_fields": [],
+            "failed_extractions": [],
+            "total_pending_fields": 0,
+            "total_failed_runs": 0,
+        }
 
     # Fields needing review
     field_q = select(ExtractedField).where(
@@ -600,6 +1057,8 @@ async def hitl_review_queue(
         ExtractedField.needs_review == True,
         ExtractedField.human_verified == False,
     ).limit(limit)
+    if visible_contract_ids is not None:
+        field_q = field_q.where(ExtractedField.contract_id.in_(list(visible_contract_ids)))
 
     result = await db.execute(field_q)
     fields = result.scalars().all()
@@ -609,9 +1068,28 @@ async def hitl_review_queue(
         ExtractionRun.tenant_id == current_user.tenant_id,
         ExtractionRun.status.in_(["partial", "failed"]),
     ).limit(20)
+    if visible_contract_ids is not None:
+        run_q = run_q.where(ExtractionRun.contract_id.in_(list(visible_contract_ids)))
 
     run_result = await db.execute(run_q)
     runs = run_result.scalars().all()
+
+    filtered_fields = []
+    for f in fields:
+        field_value = (f.human_value or f.field_value or "").strip()
+        if (
+            f.field_name == "customer_name"
+            and is_placeholder_customer(field_value)
+            and not f.human_verified
+        ):
+            continue
+        if (
+            f.field_name == "contract_name"
+            and is_placeholder_contract_name(field_value)
+            and not f.human_verified
+        ):
+            continue
+        filtered_fields.append(f)
 
     return {
         "pending_fields": [
@@ -624,7 +1102,7 @@ async def hitl_review_queue(
                 "source_snippet": f.source_snippet,
                 "page_number": f.page_number,
             }
-            for f in fields
+            for f in filtered_fields
         ],
         "failed_extractions": [
             {
@@ -637,7 +1115,7 @@ async def hitl_review_queue(
             }
             for r in runs
         ],
-        "total_pending_fields": len(fields),
+        "total_pending_fields": len(filtered_fields),
         "total_failed_runs": len(runs),
     }
 
@@ -656,7 +1134,45 @@ async def revenue_recognition(
     from app.services.revenue import get_revenue_recognition
     sd = date.fromisoformat(start_date) if start_date else None
     ed = date.fromisoformat(end_date) if end_date else None
-    return await get_revenue_recognition(db, current_user.tenant_id, contract_id, sd, ed)
+    if contract_id:
+        await assert_contract_access_or_404(db, current_user, contract_id)
+    visible_contract_ids = await get_visible_contract_ids_for_user(db, current_user)
+    return await get_revenue_recognition(
+        db,
+        current_user.tenant_id,
+        contract_id,
+        sd,
+        ed,
+        visible_contract_ids=visible_contract_ids,
+    )
+
+
+@router.get("/billing-schedule")
+async def billing_schedule(
+    contract_id: Optional[str] = Query(None),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """Get contract billing schedule rows."""
+    from app.services.revenue import get_billing_schedule
+
+    sd = date.fromisoformat(start_date) if start_date else None
+    ed = date.fromisoformat(end_date) if end_date else None
+    if contract_id:
+        await assert_contract_access_or_404(db, current_user, contract_id)
+    visible_contract_ids = await get_visible_contract_ids_for_user(db, current_user)
+    return await get_billing_schedule(
+        db,
+        current_user.tenant_id,
+        contract_id=contract_id,
+        start_date=sd,
+        end_date=ed,
+        status=status,
+        visible_contract_ids=visible_contract_ids,
+    )
 
 
 @router.get("/revenue-recognition/export")
@@ -670,11 +1186,45 @@ async def export_revenue_csv(
     from app.services.revenue import export_revenue_csv as _export
     sd = date.fromisoformat(start_date) if start_date else None
     ed = date.fromisoformat(end_date) if end_date else None
-    csv_content = await _export(db, current_user.tenant_id, sd, ed)
+    visible_contract_ids = await get_visible_contract_ids_for_user(db, current_user)
+    csv_content = await _export(
+        db,
+        current_user.tenant_id,
+        sd,
+        ed,
+        visible_contract_ids=visible_contract_ids,
+    )
     return Response(
         content=csv_content,
         media_type="text/csv",
         headers={"Content-Disposition": "attachment; filename=revenue-recognition.csv"},
+    )
+
+
+@router.get("/billing-schedule/export")
+async def export_billing_schedule_csv(
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """Export billing schedule rows as CSV."""
+    from app.services.revenue import export_billing_csv as _export_billing
+
+    sd = date.fromisoformat(start_date) if start_date else None
+    ed = date.fromisoformat(end_date) if end_date else None
+    visible_contract_ids = await get_visible_contract_ids_for_user(db, current_user)
+    csv_content = await _export_billing(
+        db,
+        current_user.tenant_id,
+        sd,
+        ed,
+        visible_contract_ids=visible_contract_ids,
+    )
+    return Response(
+        content=csv_content,
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=billing-schedule.csv"},
     )
 
 
@@ -689,6 +1239,7 @@ async def generate_notice(
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """Generate a contractual notice (termination, renewal opt-out, etc.)."""
+    await assert_contract_access_or_404(db, current_user, contract_id)
     from app.services.notice_generator import generate_notice as _generate
 
     try:
@@ -713,7 +1264,13 @@ async def pending_notices(
 ):
     """Get contracts that need notices generated soon."""
     from app.services.notice_generator import get_pending_notices
-    return await get_pending_notices(db, current_user.tenant_id, days_ahead)
+    visible_contract_ids = await get_visible_contract_ids_for_user(db, current_user)
+    return await get_pending_notices(
+        db,
+        current_user.tenant_id,
+        days_ahead,
+        visible_contract_ids=visible_contract_ids,
+    )
 
 
 # Import datetime at module level for export endpoint

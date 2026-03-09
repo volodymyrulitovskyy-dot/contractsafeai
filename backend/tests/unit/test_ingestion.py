@@ -82,6 +82,13 @@ class TestChunking:
         assert all("char_offset_start" in c for c in chunks)
         assert all("char_offset_end" in c for c in chunks)
 
+    def test_null_bytes_removed_from_chunks(self):
+        pages = [{"page_number": 1, "text": "Alpha\x00Beta\x00Gamma"}]
+        chunks = chunk_document(pages, chunk_size=1000)
+        assert len(chunks) == 1
+        assert "\x00" not in chunks[0]["content"]
+        assert chunks[0]["content"] == "AlphaBetaGamma"
+
 
 class TestClassification:
     def test_msa_keyword(self):
@@ -113,3 +120,27 @@ class TestClassification:
         doc_type, confidence = classify_document(text)
         assert doc_type == "other"
         assert confidence < 0.5
+
+    def test_classification_handles_nul_bytes(self):
+        text = "Non-Disclosure\x00 Agreement entered into by and between."
+        doc_type, confidence = classify_document(text)
+        assert doc_type == "NDA"
+        assert confidence > 0.5
+
+    def test_confidentiality_reference_alone_does_not_force_nda(self):
+        text = (
+            "The supplier shall protect confidential information and follow "
+            "the confidentiality policy. This is a software services contract."
+        )
+        doc_type, confidence = classify_document(text)
+        assert doc_type in {"MSA", "other"}
+
+    def test_single_strong_order_form_label_wins_over_weak_terms(self):
+        text = (
+            "Subscription Order Form\n"
+            "This order includes pricing and commercial details.\n"
+            "Confidential information may be exchanged."
+        )
+        doc_type, confidence = classify_document(text)
+        assert doc_type == "order_form"
+        assert confidence >= 0.58

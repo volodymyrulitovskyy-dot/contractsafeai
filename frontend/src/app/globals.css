@@ -3,7 +3,100 @@
 @tailwind utilities;
 
 @layer base {
+  :root {
+    --ink: #0f172a;
+    --panel-dark: #10162f;
+    --panel-dark-soft: #1d2753;
+    --surface: #f3f5fb;
+    --surface-card: #ffffff;
+    --line-soft: #e4e7f2;
+    --brand-green: #24b47e;
+    --brand-green-deep: #12855d;
+    --brand-blue: #4f46e5;
+  }
+
+  * {
+    @apply border-transparent;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  html {
+    scroll-behavior: smooth;
+    text-rendering: optimizeLegibility;
+  }
+
   body {
-    @apply bg-gray-50 text-gray-900 antialiased;
+    color: var(--ink);
+    font-family: var(--font-body), "Segoe UI", sans-serif;
+    background:
+      radial-gradient(circle at 10% 10%, rgba(36, 180, 126, 0.08), transparent 34%),
+      radial-gradient(circle at 92% 86%, rgba(79, 70, 229, 0.08), transparent 40%),
+      var(--surface);
+    overflow-x: hidden;
+    @apply antialiased;
+  }
+
+  a,
+  button,
+  input,
+  textarea,
+  select {
+    transition:
+      color 160ms ease,
+      background-color 160ms ease,
+      border-color 160ms ease,
+      box-shadow 200ms ease,
+      transform 200ms ease,
+      opacity 160ms ease;
+  }
+
+  ::selection {
+    background: rgba(79, 70, 229, 0.16);
+    color: #0b1220;
+  }
+}
+
+@layer components {
+  .font-display {
+    font-family: var(--font-display), "Trebuchet MS", sans-serif;
+  }
+
+  .glass-card {
+    background: linear-gradient(145deg, rgba(255, 255, 255, 0.95), rgba(249, 250, 255, 0.9));
+    border: 1px solid var(--line-soft);
+    box-shadow: 0 16px 40px rgba(15, 23, 42, 0.06);
+    backdrop-filter: blur(8px);
+    transition: box-shadow 220ms ease, border-color 180ms ease;
+  }
+
+  .fade-up {
+    animation: fadeUp 280ms cubic-bezier(0.22, 0.61, 0.36, 1) both;
+    will-change: transform, opacity;
+  }
+}
+
+@keyframes fadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+    scroll-behavior: auto !important;
   }
 }
