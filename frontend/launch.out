@@ -1,15 +1,15 @@
 
 > contractsaveai-frontend@0.1.0 dev
-> next dev --hostname 0.0.0.0
+> next dev --hostname 0.0.0.0 -p 3001
 
   ▲ Next.js 14.2.35
-  - Local:        http://localhost:3000
-  - Network:      http://0.0.0.0:3000
+  - Local:        http://localhost:3001
+  - Network:      http://0.0.0.0:3001
+  - Environments: .env.local
 
  ✓ Starting...
- ✓ Ready in 1831ms
- ○ Compiling / ...
- ✓ Compiled / in 2.7s (502 modules)
- GET / 200 in 2919ms
- ✓ Compiled in 244ms (251 modules)
- GET / 200 in 28ms
+ ✓ Ready in 2.3s
+ ○ Compiling /login ...
+ ✓ Compiled /login in 4.4s (556 modules)
+ GET /login 200 in 4596ms
+ ✓ Compiled in 268ms (279 modules)
